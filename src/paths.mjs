@@ -113,11 +113,27 @@ export function resolveDataRoot(options = {}) {
 }
 
 export function canonicalizePath(targetPath) {
+  const missingSegments = [];
+  let current = path.resolve(targetPath);
   let resolved;
-  try {
-    resolved = fs.realpathSync.native(targetPath);
-  } catch {
-    resolved = path.resolve(targetPath);
+
+  while (true) {
+    try {
+      resolved = fs.realpathSync.native(current);
+      break;
+    } catch (err) {
+      const parent = path.dirname(current);
+      if (!['ENOENT', 'ENOTDIR'].includes(err?.code) || parent === current) {
+        resolved = path.resolve(targetPath);
+        break;
+      }
+      missingSegments.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+
+  if (missingSegments.length > 0) {
+    resolved = path.join(resolved, ...missingSegments);
   }
 
   let normalized = resolved.replace(/\\/g, '/');
