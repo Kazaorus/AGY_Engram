@@ -3,7 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildRecoveryCapsule, probeGitState } from '../src/capsule.mjs';
 import { atomicWriteJson, resolveWorkspaceContext } from '../src/paths.mjs';
 import { openStore, storeExists } from '../src/store.mjs';
@@ -1008,7 +1008,13 @@ export async function runRelay(options, io = {}) {
 
 function isExecutedDirectly() {
   if (!process.argv[1]) return false;
-  return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  try {
+    const argvReal = fs.realpathSync.native(path.resolve(process.argv[1]));
+    const selfReal = fs.realpathSync.native(fileURLToPath(import.meta.url));
+    return argvReal === selfReal;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
 }
 
 if (isExecutedDirectly()) {
