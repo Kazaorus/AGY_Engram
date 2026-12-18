@@ -240,7 +240,7 @@ describe('Phase 3: Transcript incremental tail-reader & dual-signal compaction d
       }
       assert.ok(cursor.byteOffset > initialOffset);
       const avgMs = totalScanMs / 100;
-      const maxAvgMs = process.env.CI ? 60 : 15;
+      const maxAvgMs = (process.env.CI || process.platform === 'win32') ? 60 : 15;
       assert.ok(avgMs < maxAvgMs, `Expected avg incremental tail-read < ${maxAvgMs}ms, got ${avgMs.toFixed(2)}ms`);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });

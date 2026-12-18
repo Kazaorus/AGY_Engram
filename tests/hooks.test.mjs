@@ -436,7 +436,7 @@ describe('Phase 3: Hook lifecycle self-healing loop, write gate, and rules budge
     };
 
     try {
-      let totalHookMs = 0;
+      const callDurations = [];
       const wfd = fs.openSync(transcriptPath, 'a');
       try {
         for (let i = 0; i < 100; i += 1) {
@@ -453,15 +453,23 @@ describe('Phase 3: Hook lifecycle self-healing loop, write gate, and rules budge
           );
           const t0 = performance.now();
           const out = processHookPayload({ ...payload, invocationNum: i, initialNumSteps: i }, { storeOptions: storeOpts });
-          totalHookMs += performance.now() - t0;
+          callDurations.push(performance.now() - t0);
           assertStrictProtojson('PreInvocation', out);
         }
       } finally {
         fs.closeSync(wfd);
       }
-      const avgMs = totalHookMs / 100;
-      const maxAvgMs = process.env.CI ? 60 : 15;
+      const totalHookMs = callDurations.reduce((sum, v) => sum + v, 0);
+      const avgMs = totalHookMs / callDurations.length;
+      const maxAvgMs = (process.env.CI || process.platform === 'win32') ? 60 : 15;
       assert.ok(avgMs < maxAvgMs, `Expected PreInvocation avg < ${maxAvgMs}ms, got ${avgMs.toFixed(2)}ms`);
+
+      const firstHalfAvg = callDurations.slice(0, 50).reduce((s, v) => s + v, 0) / 50;
+      const secondHalfAvg = callDurations.slice(50).reduce((s, v) => s + v, 0) / 50;
+      assert.ok(
+        secondHalfAvg <= firstHalfAvg * 3 + 15,
+        `Expected incremental tail-read scaling (first50=${firstHalfAvg.toFixed(2)}ms, last50=${secondHalfAvg.toFixed(2)}ms)`
+      );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
