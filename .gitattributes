@@ -1,0 +1,8 @@
+# Enforce LF line endings so executable Node scripts and JSON configs stay consistent on Linux/macOS/Windows
+* text=auto eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

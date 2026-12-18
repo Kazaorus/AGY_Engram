@@ -1,0 +1,27 @@
+{
+  "name": "agy-engram",
+  "displayName": "AGY Engram",
+  "version": "0.1.0",
+  "description": "Zero-dependency global Antigravity plugin for compaction-resilient memory, deterministic recovery capsules, write-gated reconciliation, and fresh-context CLI relay.",
+  "author": {
+    "name": "Kazaorus",
+    "url": "https://github.com/Kazaorus"
+  },
+  "homepage": "https://github.com/Kazaorus/AGY_Engram",
+  "repository": "https://github.com/Kazaorus/AGY_Engram",
+  "license": "Apache-2.0",
+  "keywords": [
+    "memory",
+    "compaction",
+    "sqlite",
+    "mcp",
+    "hooks",
+    "relay",
+    "autonomous"
+  ],
+  "suggestedPrompts": [
+    "Call engram_rehydrate to review the current workspace invariants, active tasks, and mechanical ground truth",
+    "Pin our core architecture invariants and checkpoint the current task DAG with engram_checkpoint",
+    "Search archived Engram tasks, retired invariants, and past decisions with engram_search"
+  ]
+}

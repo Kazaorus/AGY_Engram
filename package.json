@@ -1,0 +1,27 @@
+{
+  "name": "agy-engram",
+  "version": "0.1.0",
+  "description": "Zero-dependency global Antigravity plugin for compaction-resilient memory and long-run autonomous execution.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.mjs"
+  },
+  "keywords": [
+    "antigravity",
+    "plugin",
+    "mcp",
+    "sqlite",
+    "compaction",
+    "memory"
+  ],
+  "author": "Kazaorus",
+  "homepage": "https://github.com/Kazaorus/AGY_Engram#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Kazaorus/AGY_Engram.git"
+  },
+  "license": "Apache-2.0"
+}

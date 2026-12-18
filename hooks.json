@@ -1,0 +1,49 @@
+{
+  "agy-engram": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node --disable-warning=ExperimentalWarning src/hook-entry.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node --disable-warning=ExperimentalWarning src/hook-entry.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|mcp_agy-fast_fast_apply_edits|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --disable-warning=ExperimentalWarning src/hook-entry.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|mcp_agy-fast_fast_apply_edits|run_command|.*engram_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --disable-warning=ExperimentalWarning src/hook-entry.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node --disable-warning=ExperimentalWarning src/hook-entry.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}
