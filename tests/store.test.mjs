@@ -109,6 +109,13 @@ describe('Phase 1: paths, store, and capsule', () => {
       const plainDir = path.join(tmp, 'plain-dir');
       fs.mkdirSync(plainDir, { recursive: true });
       assert.equal(canonicalizePath(findWorkspaceRoot(plainDir)), canonicalizePath(plainDir));
+      if (process.platform === 'win32') {
+        const missingChild = path.join(plainDir.toUpperCase(), 'MISSING.TXT');
+        assert.equal(
+          canonicalizePath(missingChild),
+          path.join(canonicalizePath(plainDir), 'MISSING.TXT').replace(/\\/g, '/')
+        );
+      }
 
       // 7. Config defaults
       const cfg = loadConfig({ dataRoot: explicitData });
