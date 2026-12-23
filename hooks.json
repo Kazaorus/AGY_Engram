@@ -28,7 +28,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "edit_file|write_file|mcp_agy-fast_fast_apply_edits|run_command|.*engram_.*",
+        "matcher": "edit_file|write_file|mcp_agy-fast_fast_apply_edits|run_command|.*engram_.*|call_mcp_tool",
         "hooks": [
           {
             "type": "command",

@@ -112,22 +112,20 @@ function startMcpClient(envOverrides = {}, cwd = REPO_ROOT) {
 }
 
 describe('Phase 2: Zero-dependency Stdio MCP Server', () => {
-  it('validates mcp_config.json schema and all 6 eager tool declarations', () => {
+  it('validates mcp_config.json schema uses lazy tool loading and PostToolUse matches call_mcp_tool', () => {
     const configPath = path.join(REPO_ROOT, 'mcp_config.json');
     const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     assert.ok(cfg.mcpServers?.engram);
     assert.equal(cfg.mcpServers.engram.command, 'node');
     assert.ok(cfg.mcpServers.engram.args.includes('--disable-warning=ExperimentalWarning'));
     assert.ok(cfg.mcpServers.engram.args.includes('${PLUGIN_ROOT}/src/mcp-server.mjs'));
-    const toolNames = Object.keys(cfg.mcpServers.engram.tools).sort();
-    assert.deepEqual(toolNames, [
-      'engram_ack_rehydrate',
-      'engram_checkpoint',
-      'engram_pin',
-      'engram_rehydrate',
-      'engram_search',
-      'engram_task',
-    ]);
+    // Omit eager per-tool declarations to avoid Antigravity host tool eviction ("not enabled").
+    assert.equal(cfg.mcpServers.engram.tools, undefined);
+    // Lazy MCP calls arrive as call_mcp_tool, so PostToolUse must match it for gate unlocks.
+    const hooksPath = path.join(REPO_ROOT, 'hooks.json');
+    const hooks = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
+    const postMatchers = (hooks['agy-engram']?.PostToolUse || []).map((entry) => entry.matcher || '');
+    assert.ok(postMatchers.some((m) => new RegExp(m).test('call_mcp_tool')));
   });
 
   it('completes initialize -> tools/list -> all 6 tools end-to-end with zero stderr noise and FTS5 recall', async () => {

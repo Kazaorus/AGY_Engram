@@ -5,27 +5,7 @@
       "args": [
         "--disable-warning=ExperimentalWarning",
         "${PLUGIN_ROOT}/src/mcp-server.mjs"
-      ],
-      "tools": {
-        "engram_checkpoint": {
-          "eager": true
-        },
-        "engram_pin": {
-          "eager": true
-        },
-        "engram_task": {
-          "eager": true
-        },
-        "engram_rehydrate": {
-          "eager": true
-        },
-        "engram_ack_rehydrate": {
-          "eager": true
-        },
-        "engram_search": {
-          "eager": true
-        }
-      }
+      ]
     }
   }
 }
