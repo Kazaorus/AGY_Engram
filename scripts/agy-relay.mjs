@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildRecoveryCapsule, probeGitState } from '../src/capsule.mjs';
 import { atomicWriteJson, resolveWorkspaceContext } from '../src/paths.mjs';
-import { openStore, storeExists } from '../src/store.mjs';
+import { openStore, redactSensitive, storeExists } from '../src/store.mjs';
 
 export const EXIT_CODES = Object.freeze({
   COMPLETED: 0,
@@ -33,7 +33,7 @@ Usage:
 
 Options:
   --workspace <path>        Target workspace directory (default: cwd)
-  --goal <text>             Initial autonomous goal (written if no active goal exists)
+  --goal <text>             Override the saved goal for this run (previews never persist it)
   --goal-file <path>        Read initial goal text from a UTF-8 file
   --max-generations <n>     Maximum relay generations (default: ${DEFAULTS.maxGenerations})
   --tasks-per-gen <n>       Ready tasks sliced per generation (default: ${DEFAULTS.tasksPerGen})
@@ -53,7 +53,7 @@ Exit codes:
   0  COMPLETED        All tasks done/archived (or --dry-run / --status / --help succeeded)
   1  USAGE_ERROR      Invalid CLI arguments or missing goal/tasks
   2  STALLED          Consecutive stall limit reached or all remaining tasks blocked
-  3  ERROR_LIMIT      Consecutive process failure/timeout limit reached
+  3  ERROR_LIMIT      Failure/timeout limit reached or final generation exited unsuccessfully
   4  MAX_GENERATIONS  Reached --max-generations with unfinished tasks remaining
 `
   );
@@ -306,11 +306,13 @@ function summarizeTaskCounts(allTasks, readyTasks) {
 function captureStateFingerprint(workspacePath, options = {}) {
   const store = openStore(workspacePath, {
     env: options.env,
+    preview: options.preview,
+    persistPointer: !options.preview,
     registerWorkspace: options.registerWorkspace !== false,
   });
   try {
     const meta = store.getAllMeta();
-    const allTasks = store.listTasks({ includeArchived: true, limit: 1000 });
+    const allTasks = store.listTasks({ includeArchived: true, limit: -1 });
     const readyTasks = store.getReadyTasks({ includeInProgress: true });
     const latestCompaction = store.getLatestCompactionEvent();
     const taskMap = {};
@@ -337,7 +339,12 @@ function captureStateFingerprint(workspacePath, options = {}) {
       readyTasks,
       taskCounts: summarizeTaskCounts(allTasks, readyTasks),
       taskMap,
-      lastCheckpointAt: meta.last_checkpoint_at || '',
+      checkpointContent: JSON.stringify([
+        meta.active_focus, meta.next_action,
+        store.listInvariants({ limit: -1 }).map(i => [i.scope, i.content, i.pinned]),
+        store.listFailures({ limit: -1 }).map(f => [f.approach, f.why_failed, f.do_not_retry_unless]),
+        store.listDecisions({ limit: -1 }).map(d => [d.decision, d.rationale, d.affected_files]),
+      ]),
       latestCompactionId: latestCompaction?.id ?? 0,
       latestCompactionEpoch: latestCompaction?.epoch ?? 0,
       git: {
@@ -377,9 +384,7 @@ function compareFingerprints(before, after) {
     }
   }
 
-  const checkpointUpdated = Boolean(
-    after.lastCheckpointAt && after.lastCheckpointAt !== before.lastCheckpointAt
-  );
+  const checkpointUpdated = after.checkpointContent !== before.checkpointContent;
   const gitCommitted = Boolean(
     after.git.headFull && after.git.headFull !== before.git.headFull
   );
@@ -542,7 +547,8 @@ function spawnGeneration({
         env: childEnv,
         shell: binaryInfo.useShell,
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        // Tool output may contain credentials and private conversation history.
+        stdio: 'ignore',
       });
     } catch (err) {
       spawnError = err?.message || String(err);
@@ -558,13 +564,6 @@ function spawnGeneration({
       killProcessTree(child);
     }, timeoutMs);
     timer.unref();
-
-    child.stdout?.on('data', (chunk) => {
-      logStream.write(chunk);
-    });
-    child.stderr?.on('data', (chunk) => {
-      logStream.write(chunk);
-    });
 
     child.on('error', (err) => {
       clearTimeout(timer);
@@ -606,7 +605,7 @@ export function getRelayStatus(workspacePath, options = {}) {
     const store = openStore(workspacePath, { env, registerWorkspace: false });
     try {
       const meta = store.getAllMeta();
-      const allTasks = store.listTasks({ includeArchived: true, limit: 1000 });
+      const allTasks = store.listTasks({ includeArchived: true, limit: -1 });
       const readyTasks = store.getReadyTasks({ includeInProgress: true });
       const latestCompaction = store.getLatestCompactionEvent();
       dbState = {
@@ -726,24 +725,10 @@ export async function runRelay(options, io = {}) {
     resolvedGoal = fs.readFileSync(options.goalFile, 'utf8').trim();
   }
 
-  // Seed initial goal and autonomous_mode if requested and absent
-  const bootstrapStore = openStore(options.workspace, { env, registerWorkspace: true });
-  const context = bootstrapStore.context;
-  try {
-    const existingGoal = bootstrapStore.getMeta('initial_goal', '');
-    if (resolvedGoal && !existingGoal) {
-      bootstrapStore.setMeta('initial_goal', resolvedGoal);
-      bootstrapStore.setMeta('autonomous_mode', 'true');
-    } else if (resolvedGoal && bootstrapStore.getMeta('autonomous_mode', '') !== 'true') {
-      bootstrapStore.setMeta('autonomous_mode', 'true');
-    }
-    resolvedGoal = bootstrapStore.getMeta('initial_goal', '') || resolvedGoal;
-  } finally {
-    bootstrapStore.close();
-  }
-
   const binaryInfo = resolveAgyBinary(options.agyBin, env);
-  const initialFp = captureStateFingerprint(options.workspace, { env });
+  const initialFp = captureStateFingerprint(options.workspace, { env, preview: options.dryRun });
+  const context = initialFp.context;
+  resolvedGoal = redactSensitive(resolvedGoal || initialFp.meta.initial_goal || '');
 
   const summary = {
     status: 'RUNNING',
@@ -812,10 +797,10 @@ export async function runRelay(options, io = {}) {
   // Dry-run mode: build and print generation 1 preview without spawning agy
   if (options.dryRun) {
     const targetTasks = initialFp.readyTasks.slice(0, options.tasksPerGen);
-    const previewStore = openStore(options.workspace, { env, registerWorkspace: false });
+    const previewStore = openStore(options.workspace, { env, preview: true, persistPointer: false });
     let capsule;
     try {
-      capsule = buildRecoveryCapsule(previewStore, { includeGit: true });
+      capsule = buildRecoveryCapsule(previewStore, { includeGit: true, goal: resolvedGoal });
     } finally {
       previewStore.close();
     }
@@ -864,6 +849,15 @@ export async function runRelay(options, io = {}) {
       );
     }
     return { exitCode: EXIT_CODES.COMPLETED, status: 'DRY_RUN', preview };
+  }
+
+  if (resolvedGoal && resolvedGoal !== initialFp.meta.initial_goal) {
+    const store = openStore(options.workspace, { env, registerWorkspace: false });
+    try {
+      store.setMeta('initial_goal', resolvedGoal);
+    } finally {
+      store.close();
+    }
   }
 
   let consecutiveStalls = 0;
@@ -960,7 +954,15 @@ export async function runRelay(options, io = {}) {
 
     writeSummaries(context.relayLogsDir, summary, false);
 
-    // Immediate completion check right after generation finishes
+    // A failed generation may have marked its last task done before verification.
+    if (processFailed && isAllComplete(currentFp.taskCounts)) {
+      summary.status = 'ERROR_LIMIT';
+      summary.reason = 'Final generation failed after marking all tasks complete. Verify before resuming.';
+      summary.exitCode = EXIT_CODES.ERROR_LIMIT;
+      writeSummaries(context.relayLogsDir, summary, true);
+      stderr.write(`[RELAY] ERROR_LIMIT: ${summary.reason}\n`);
+      return { exitCode: summary.exitCode, status: summary.status, summary };
+    }
     if (isAllComplete(currentFp.taskCounts)) {
       summary.status = 'COMPLETED';
       summary.reason = `All tasks completed in ${gen} generation(s).`;

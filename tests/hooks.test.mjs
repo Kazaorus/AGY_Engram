@@ -8,6 +8,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { isReadOnlyCommand, processHookPayload } from '../src/hook-entry.mjs';
+import { handleToolCall } from '../src/mcp-server.mjs';
 import { openStore } from '../src/store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -21,6 +22,20 @@ function makeTempDir(prefix) {
 
 function appendJsonl(filePath, obj) {
   fs.appendFileSync(filePath, `${JSON.stringify(obj)}\n`, 'utf8');
+}
+
+function acknowledge(common, dataRoot, capsule, confirmed_next_action) {
+  const args = {
+    workspace_path: common.cwd,
+    conversation_id: common.conversationId,
+    recovery_id: capsule.match(/recovery_id=([\w-]+)/)[1],
+    confirmed_next_action,
+  };
+  const result = handleToolCall('engram_ack_rehydrate', args, {
+    storeOptions: { env: { AGY_ENGRAM_DATA_DIR: dataRoot } },
+  });
+  assert.equal(JSON.parse(result.content[0].text).write_gate, 'unlocked');
+  return args;
 }
 
 function invokeHookSubprocess(payload, dataRoot) {
@@ -253,7 +268,7 @@ describe('Phase 3: Hook lifecycle self-healing loop, write gate, and rules budge
         {
           ...common,
           hookEventName: 'PostToolUse',
-          toolCall: { id: 'tc7', name: 'mcp_engram_engram_ack_rehydrate', args: { confirmed_next_action: 'Edit app.mjs' } },
+          toolCall: { id: 'tc7', name: 'mcp_engram_engram_ack_rehydrate', args: acknowledge(common, dataRoot, capsuleA, 'Edit app.mjs') },
         },
         dataRoot
       );
@@ -416,6 +431,51 @@ describe('Phase 3: Hook lifecycle self-healing loop, write gate, and rules budge
     }
   });
 
+  it('blocks a first-response write after desktop auto-compaction and injects the same recovery once', t => {
+    const root = makeTempDir('engram-desktop-');
+    const dataRoot = path.join(root, 'data');
+    const transcriptPath = path.join(root, 'transcript.jsonl');
+    const common = { cwd: root, conversationId: 'desktop-A', transcriptPath };
+    let store;
+    t.after(() => {
+      store?.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    const invoke = (hookEventName, args) => {
+      const out = invokeHookSubprocess({ ...common, hookEventName, ...args }, dataRoot);
+      assertStrictProtojson(hookEventName, out);
+      return out;
+    };
+    // The host compacts after PreInvocation but before the first write request.
+    appendJsonl(transcriptPath, { step_index: 37, type: 'PLANNER_RESPONSE', input_tokens: 480000 });
+    appendJsonl(transcriptPath, { step_index: 38, type: 'USER_INPUT' });
+    invoke('PreInvocation', { initialNumSteps: 39 });
+    appendJsonl(transcriptPath, { step_index: 39, type: 'SYSTEM_MESSAGE' });
+    appendJsonl(transcriptPath, { step_index: 40, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' });
+    appendJsonl(transcriptPath, { step_index: 41, type: 'PLANNER_RESPONSE', input_tokens: 60000 });
+    const toolCall = { name: 'write_file', args: { Path: 'probe.txt' } };
+    const first = invoke('PreToolUse', { stepIdx: 42, toolCall });
+    assert.equal(first.decision, 'deny');
+    assert.match(first.reason, /Write Gate 1\/3/);
+    assert.match(first.reason, /engram_rehydrate/);
+    store = openStore(root, { env: { AGY_ENGRAM_DATA_DIR: dataRoot } });
+    const cursor = () => store.getCursor(common.conversationId);
+    const id = cursor().writeGate.recoveryId;
+    assert.ok(id && first.reason.includes(id));
+    assert.equal(cursor().compactionHistory[0].capsuleInjectedAtStep, null);
+    assert.equal(cursor().writeGate.denyCount, 1);
+    appendJsonl(transcriptPath, { step_index: 42, type: 'GENERIC', status: 'ERROR' });
+    const next = invoke('PreInvocation', { initialNumSteps: 43 });
+    const capsule = next.injectSteps[0].systemMessage.systemMessage;
+    assert.ok(capsule.includes(id) && capsule.includes('ACTION REQUIRED'));
+    assert.equal(cursor().compactionHistory[0].capsuleInjectedAtStep, 43);
+    assert.equal(cursor().writeGate.denyCount, 1);
+    assert.deepEqual(invoke('PreInvocation', { initialNumSteps: 43 }), {});
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM compaction_events').get().n, 1);
+    acknowledge(common, dataRoot, capsule, 'continue');
+    assert.equal(invoke('PreToolUse', { toolCall }).decision, 'allow');
+  });
+
   it('averages < 15ms across 100 PreInvocation hook calls with incremental tail-read', () => {
     const tmp = makeTempDir('engram-preinv-perf-');
     const dataRoot = path.join(tmp, 'data');
@@ -513,7 +573,7 @@ describe('Phase 3: Hook lifecycle self-healing loop, write gate, and rules budge
           ...common,
           hookEventName: 'PostToolUse',
           stepIdx: 49,
-          toolCall: { id: 'ack-orig', name: 'mcp_agy-engram_engram_engram_ack_rehydrate', args: { confirmed_next_action: 'Proceed' } },
+          toolCall: { id: 'ack-orig', name: 'mcp_agy-engram_engram_engram_ack_rehydrate', args: acknowledge(common, dataRoot, pre1.injectSteps[0].systemMessage.systemMessage, 'Proceed') },
         },
         dataRoot
       );
@@ -559,7 +619,7 @@ describe('Phase 3: Hook lifecycle self-healing loop, write gate, and rules budge
           ...common,
           hookEventName: 'PostToolUse',
           stepIdx: 48,
-          toolCall: { id: 'ack-rewound', name: 'mcp_agy-engram_engram_engram_ack_rehydrate', args: { confirmed_next_action: 'Write probe file' } },
+          toolCall: { id: 'ack-rewound', name: 'mcp_agy-engram_engram_engram_ack_rehydrate', args: acknowledge(common, dataRoot, rewoundCapsule, 'Write probe file') },
         },
         dataRoot
       );

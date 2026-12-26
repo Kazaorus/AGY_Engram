@@ -99,13 +99,12 @@ function startMcpClient(envOverrides = {}, cwd = REPO_ROOT) {
     });
   }
 
+  const closed = new Promise(resolve => {
+    child.once('close', code => resolve({ code, stderr: stderrBuf, unsolicited }));
+  });
   function close() {
-    return new Promise((resolve) => {
-      child.on('close', (code) => {
-        resolve({ code, stderr: stderrBuf, unsolicited });
-      });
-      child.stdin.end();
-    });
+    if (!child.stdin.writableEnded) child.stdin.end();
+    return closed;
   }
 
   return { request, notify, sendRaw, close };
@@ -168,6 +167,10 @@ describe('Phase 2: Zero-dependency Stdio MCP Server', () => {
       ]);
 
       // 3. engram_checkpoint
+      const schema = listRes.result.tools.find(t => t.name === 'engram_checkpoint').inputSchema.properties;
+      assert.ok(schema.decisions_add.items.properties.source.enum.includes('tool'));
+      assert.ok(schema.failures_add.items.properties.supersedes);
+      assert.ok(schema.invariants_add.items.oneOf[1].properties.valid_until);
       const cpRes = await client.request('tools/call', {
         name: 'engram_checkpoint',
         arguments: {
@@ -194,6 +197,8 @@ describe('Phase 2: Zero-dependency Stdio MCP Server', () => {
           decisions_add: [
             {
               id: 'dec_stdio',
+              source: 'tool',
+              task_id: 't_tools',
               decision: 'Use newline-delimited JSON-RPC 2.0 over stdio',
               rationale: 'Matches Antigravity MCP Stdio host transport without external SDK',
               affected_files: ['src/protocol.mjs'],
@@ -290,7 +295,7 @@ describe('Phase 2: Zero-dependency Stdio MCP Server', () => {
 
       // 7. engram_ack_rehydrate (seed a compaction event then ack via MCP)
       const directStore = openStore(workspace, { env: { AGY_ENGRAM_DATA_DIR: dataRoot } });
-      directStore.recordCompactionEvent({
+      const recoveryId = directStore.recordCompactionEvent({
         conversation_id: 'conv-mcp-1',
         epoch: 1,
         signal: 'step_type',
@@ -304,6 +309,7 @@ describe('Phase 2: Zero-dependency Stdio MCP Server', () => {
         arguments: {
           workspace_path: workspace,
           conversation_id: 'conv-mcp-1',
+          recovery_id: recoveryId,
           summary_drift_notes: 'Compacted summary omitted src/protocol.mjs staleness.',
           confirmed_next_action: 'Re-read src/protocol.mjs before completing release notes.',
         },
@@ -315,7 +321,7 @@ describe('Phase 2: Zero-dependency Stdio MCP Server', () => {
 
       const rehydrateAfterAck = await client.request('tools/call', {
         name: 'engram_rehydrate',
-        arguments: { workspace_path: workspace, include_git: false },
+        arguments: { workspace_path: workspace, conversation_id: 'conv-mcp-1', include_git: false },
       });
       assert.ok(
         rehydrateAfterAck.result.content[0].text.includes(
@@ -324,6 +330,13 @@ describe('Phase 2: Zero-dependency Stdio MCP Server', () => {
       );
 
       // 8. engram_search via FTS5 (archived tasks, historical decisions, retired invariants)
+      const liveRule = await client.request('tools/call', {
+        name: 'engram_search',
+        arguments: { workspace_path: workspace, query: 'runtime npm dependencies', kind: 'invariant' },
+      });
+      const liveHits = JSON.parse(liveRule.result.content[0].text).results;
+      assert.deepEqual(liveHits.map(hit => [hit.ref_id, hit.memory_status]), [['inv_zero_deps', 'active']]);
+
       const searchArchivedTask = await client.request('tools/call', {
         name: 'engram_search',
         arguments: { workspace_path: workspace, query: 'Stdio JSON-RPC framing', kind: 'task' },
@@ -341,6 +354,9 @@ describe('Phase 2: Zero-dependency Stdio MCP Server', () => {
       assert.equal(decSearchBody.ok, true);
       assert.equal(decSearchBody.count, 1);
       assert.equal(decSearchBody.results[0].ref_id, 'dec_stdio');
+      assert.equal(decSearchBody.results[0].source, 'tool');
+      assert.equal(decSearchBody.results[0].task_id, 't_tools');
+      assert.equal(decSearchBody.results[0].memory_status, 'active');
 
       const searchRetiredInv = await client.request('tools/call', {
         name: 'engram_search',
@@ -349,11 +365,13 @@ describe('Phase 2: Zero-dependency Stdio MCP Server', () => {
       const invSearchBody = JSON.parse(searchRetiredInv.result.content[0].text);
       assert.equal(invSearchBody.count, 1);
       assert.equal(invSearchBody.results[0].ref_id, 'inv_temp_flag');
+      assert.equal(invSearchBody.results[0].memory_status, 'retired');
 
       const { code, stderr } = await client.close();
       assert.equal(code, 0);
       assert.equal(stderr, '', `Expected zero stderr output, got: ${stderr}`);
     } finally {
+      await client.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
@@ -421,6 +439,7 @@ describe('Phase 2: Zero-dependency Stdio MCP Server', () => {
       assert.equal(code, 0);
       assert.equal(stderr, '', `Expected zero stderr output, got: ${stderr}`);
     } finally {
+      await client.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

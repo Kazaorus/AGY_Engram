@@ -8,7 +8,7 @@ import {
   resolveWorkspaceContext,
   updateRegistry,
 } from './paths.mjs';
-import { openStore, storeExists } from './store.mjs';
+import { openStore, redactSensitive, storeExists } from './store.mjs';
 import { createDefaultCursor, normalizeCursor, scanTranscriptIncremental } from './transcript.mjs';
 
 const CODE_WRITE_TOOLS = new Set([
@@ -69,22 +69,6 @@ export function loadCursor(cursorPath, conversationId, config) {
     // Missing or corrupted cursor resets safely
   }
   return createDefaultCursor(conversationId, config);
-}
-
-export function saveCursor(cursorPath, cursor) {
-  const serialized = JSON.stringify(cursor);
-  try {
-    fs.writeFileSync(cursorPath, serialized, 'utf8');
-  } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      try {
-        fs.mkdirSync(path.dirname(cursorPath), { recursive: true });
-        fs.writeFileSync(cursorPath, serialized, 'utf8');
-      } catch {
-        // Fail-open on cursor write error
-      }
-    }
-  }
 }
 
 export function extractToolTargetPaths(toolName, toolArgs, baseCwd) {
@@ -163,35 +147,34 @@ export function isReadOnlyCommand(commandLine) {
   return true;
 }
 
-function resolveLogicalToolName(toolCall) {
-  const rawName = String(toolCall?.name || '');
-  if (rawName === 'call_mcp_tool' && toolCall?.args && typeof toolCall.args.ToolName === 'string') {
-    return toolCall.args.ToolName;
+function resolveTool(toolCall = {}) {
+  const { name, args = {} } = toolCall;
+  if (name !== 'call_mcp_tool') return { name, args };
+  let nested = args.Arguments || {};
+  if (typeof nested === 'string') {
+    try { nested = JSON.parse(nested); } catch { nested = {}; }
   }
-  return rawName;
+  const server = args.ServerName || '';
+  const tool = args.ToolName || '';
+  return { name: server ? `mcp_${server}_${tool}` : tool, args: nested || {} };
 }
 
-function handleSessionStart(payload, context, config, storeOpts) {
-  try {
-    updateRegistry(context);
-  } catch {
-    // Best-effort lazy registration
+function scopeEngramCall(payload, context, relay) {
+  const { name, args } = resolveTool(payload.toolCall);
+  if (!/(?:^|_)engram_(?:checkpoint|pin|search|rehydrate|ack_rehydrate)$/.test(name)) return null;
+  const id = payload.conversationId;
+  if (!id || (relay && name.endsWith('engram_checkpoint'))) return { decision: 'allow' };
+  if (args.conversation_id && args.conversation_id !== id) {
+    return { decision: 'deny', reason: 'Engram conversation_id does not match this conversation.' };
   }
-
-  if (!storeExists(context.rawRoot, storeOpts)) {
-    return {};
+  const bound = { conversation_id: id, workspace_path: args.workspace_path || context.rawRoot };
+  if (/engram_(?:checkpoint|pin)$/.test(name) && Number.isSafeInteger(payload.stepIdx) && payload.stepIdx >= 0) {
+    bound.source_step = payload.stepIdx;
   }
-
-  const store = openStore(context.rawRoot, { ...storeOpts, registerWorkspace: false });
-  try {
-    if (!store.hasActiveState()) {
-      return {};
-    }
-    const summary = buildColdStartSummary(store, { maxChars: config.coldStartMaxChars });
-    return makeInjectSteps(summary);
-  } finally {
-    store.close();
-  }
+  if (payload.toolCall.name !== 'call_mcp_tool') return { decision: 'allow', overwrite: bound };
+  const merged = { ...args, ...bound };
+  const serialized = typeof payload.toolCall.args.Arguments === 'string';
+  return { decision: 'allow', overwrite: { Arguments: serialized ? JSON.stringify(merged) : merged } };
 }
 
 function getLatestCompactionEntry(cursor) {
@@ -221,114 +204,64 @@ function resolveToolStepIndex(payload, cursor, fallbackOffset = 2) {
   );
 }
 
-function handlePreInvocation(payload, context, config, storeOpts) {
-  const convId = String(payload?.conversationId || '');
-  const cursorPath = resolveCursorPath(payload, context);
-  const cursor = loadCursor(cursorPath, convId, config);
-
-  const scan = scanTranscriptIncremental(payload?.transcriptPath, cursor, {
-    config,
-    conversationId: convId,
-    initialNumSteps: payload?.initialNumSteps,
-  });
-
-  const isStepZeroRewind = scan.rewind.detected && scan.rewind.toStep === 0;
-  if (scan.capturedInitialGoal && (!scan.cursor.initialGoalCaptured || isStepZeroRewind)) {
-    const store = openStore(context.rawRoot, storeOpts);
-    try {
-      if (!store.getMeta('initial_goal') || isStepZeroRewind) {
-        store.setMeta('initial_goal', scan.capturedInitialGoal);
-      }
-      scan.cursor.initialGoalCaptured = true;
-      scan.changed = true;
-    } finally {
-      store.close();
-    }
+function applyTranscriptChanges(store, scan) {
+  const convId = scan.cursor.conversationId;
+  const replacedStep = scan.truncated && scan.entriesProcessed > 0
+    ? 0
+    : scan.rewind.firstReplacedStep ?? scan.rewind.toStep;
+  if (replacedStep !== null) store.rewindConversation(convId, replacedStep);
+  if (replacedStep === 0) {
+    store.setConversationMeta(convId, { initial_goal: '', active_focus: '', autonomous_mode: 'false' });
+  }
+  if (scan.capturedInitialGoal) {
+    store.setConversationMeta(convId, { initial_goal: redactSensitive(scan.capturedInitialGoal) });
+    scan.cursor.initialGoalCaptured = true;
+    scan.changed = true;
   }
 
-  if (scan.compaction.detected) {
-    const store = openStore(context.rawRoot, storeOpts);
-    try {
-      store.recordCompactionEvent({
-        conversation_id: convId,
-        epoch: scan.compaction.epoch,
-        signal: scan.compaction.signal,
-        tokens_before: scan.compaction.tokensBefore,
-        tokens_after: scan.compaction.tokensAfter,
-      });
+  if (scan.cursor.writeGate.locked && !scan.cursor.writeGate.recoveryId) {
+    store.recordCompactionEvent({
+      conversation_id: convId, cursor: scan.cursor, epoch: scan.cursor.compactionEpoch,
+      signal: scan.compaction.detected ? scan.compaction.signal : 'rewind_rehydrate',
+      tokens_before: scan.compaction.tokensBefore, tokens_after: scan.compaction.tokensAfter,
+    });
+  } else if (scan.changed) {
+    store.saveCursor(convId, scan.cursor);
+  }
+}
 
-      const capsule = buildRecoveryCapsule(store, {
-        maxChars: config.capsuleMaxChars,
-        maxPinnedInvariants: config.maxPinnedInvariants,
-        compactionEpoch: scan.compaction.epoch,
-        writeGateLocked: true,
-        conversationId: convId,
-      });
-
-      const latest = getLatestCompactionEntry(scan.cursor);
-      if (latest) {
-        latest.capsuleInjectedAtStep = resolveInjectedStepIndex(payload, scan.cursor);
-      }
-      saveCursor(cursorPath, scan.cursor);
-      return makeInjectSteps(capsule);
-    } finally {
-      store.close();
-    }
+function handlePreInvocation(payload, store, config, cursor) {
+  const convId = cursor.conversationId;
+  const scan = scanTranscriptIncremental(payload.transcriptPath, cursor, {
+    config, conversationId: convId, initialNumSteps: payload.initialNumSteps,
+  });
+  // Some tool callbacks omit the transcript path. Keep it scoped to this conversation.
+  if (payload.transcriptPath && payload.transcriptPath !== cursor.transcriptPath) {
+    scan.cursor.transcriptPath = payload.transcriptPath;
+    scan.changed = true;
+  }
+  const latest = getLatestCompactionEntry(scan.cursor);
+  const migratedLock = scan.cursor.writeGate.locked && !scan.cursor.writeGate.recoveryId;
+  const inject = scan.compaction.detected || scan.rewind.needsRehydrate || migratedLock ||
+    latest?.capsuleInjectedAtStep === null;
+  if (inject && latest) {
+    latest.capsuleInjectedAtStep = resolveInjectedStepIndex(payload, scan.cursor);
+    scan.changed = true;
+  }
+  applyTranscriptChanges(store, scan);
+  if (inject) {
+    return makeInjectSteps(buildRecoveryCapsule(store, {
+      maxChars: config.capsuleMaxChars,
+      maxPinnedInvariants: config.maxPinnedInvariants,
+      conversationId: convId,
+      rewindInfo: scan.rewind.detected ? scan.rewind : null,
+    }));
   }
 
   if (scan.rewind.detected) {
-    if (scan.rewind.needsRehydrate) {
-      const store = openStore(context.rawRoot, storeOpts);
-      try {
-        store.recordCompactionEvent({
-          conversation_id: convId,
-          epoch: scan.rewind.activeCompactionEpoch,
-          signal: 'rewind_rehydrate',
-          tokens_before: null,
-          tokens_after: null,
-        });
-
-        const capsule = buildRecoveryCapsule(store, {
-          maxChars: config.capsuleMaxChars,
-          maxPinnedInvariants: config.maxPinnedInvariants,
-          compactionEpoch: scan.rewind.activeCompactionEpoch,
-          writeGateLocked: Boolean(scan.cursor.writeGate?.locked),
-          conversationId: convId,
-          rewindInfo: {
-            fromStep: scan.rewind.fromStep,
-            toStep: scan.rewind.toStep,
-          },
-        });
-
-        const latest = getLatestCompactionEntry(scan.cursor);
-        if (latest) {
-          latest.capsuleInjectedAtStep = resolveInjectedStepIndex(payload, scan.cursor);
-        }
-        saveCursor(cursorPath, scan.cursor);
-        return makeInjectSteps(capsule);
-      } finally {
-        store.close();
-      }
-    }
-
-    saveCursor(cursorPath, scan.cursor);
-    if (storeExists(context.rawRoot, storeOpts)) {
-      const store = openStore(context.rawRoot, { ...storeOpts, registerWorkspace: false });
-      try {
-        if (store.hasActiveState()) {
-          return makeInjectSteps(
-            `[AGY Engram Rewind Sync] Conversation rewound from step ${scan.rewind.fromStep} to step ${scan.rewind.toStep}. External workspace files and SQLite memory are not rolled back by chat rewind; verify workspace state or call \`engram_rehydrate\` if prior edits occurred.`
-          );
-        }
-      } finally {
-        store.close();
-      }
-    }
-    return {};
-  }
-
-  if (scan.changed) {
-    saveCursor(cursorPath, scan.cursor);
+    return store.hasActiveState(convId) ? makeInjectSteps(
+      `[AGY Engram Rewind Sync] Conversation rewound from step ${scan.rewind.fromStep} to step ${scan.rewind.toStep}. External files and shared memory were not rolled back. Verify workspace state.`
+    ) : {};
   }
 
   if (scan.watermarkAlert === 'hard') {
@@ -352,19 +285,12 @@ function handlePreInvocation(payload, context, config, storeOpts) {
   return {};
 }
 
-function handlePreToolUse(payload, context, config, storeOpts) {
-  const convId = String(payload?.conversationId || '');
-  const cursorPath = resolveCursorPath(payload, context);
-  const cursor = loadCursor(cursorPath, convId, config);
-
-  // Fast allow path (< 3ms, zero SQLite access)
-  if (!cursor.writeGate?.locked) {
+function handlePreToolUse(payload, store, config, cursor) {
+  const convId = cursor.conversationId;
+  const { name: toolName, args: toolArgs } = resolveTool(payload.toolCall);
+  if (!CODE_WRITE_TOOLS.has(toolName) && toolName !== 'run_command') {
     return { decision: 'allow' };
   }
-
-  const toolCall = payload?.toolCall || {};
-  const toolName = String(toolCall.name || '');
-  const toolArgs = toolCall.args || {};
   const baseCwd = resolveWorkspaceFromPayload(payload);
 
   // Allow writes strictly inside artifactDirectoryPath (plans, scratch files)
@@ -383,15 +309,35 @@ function handlePreToolUse(payload, context, config, storeOpts) {
     }
   }
 
-  // Gate hit: increment deny counter and check 3-strike circuit breaker
+  // Auto-compaction may occur after PreInvocation, inside the model request.
+  // Only commit an early scan for recovery. Ordinary reminders belong to PreInvocation.
+  const transcriptPath = payload.transcriptPath || cursor.transcriptPath;
+  if (transcriptPath) {
+    const scan = scanTranscriptIncremental(transcriptPath, cursor, { config });
+    if (scan.compaction.detected || scan.rewind.needsRehydrate) {
+      const latest = getLatestCompactionEntry(scan.cursor);
+      if (latest) latest.capsuleInjectedAtStep = null;
+      applyTranscriptChanges(store, scan);
+      cursor = scan.cursor;
+    } else if (!cursor.writeGate.locked) {
+      const observedStep = Math.max(scan.cursor.lastStepIndex, getLatestCompactionEntry(cursor)?.ackedAtStep ?? -1);
+      if (scan.incomplete || (!scan.hasPlannerResponse && Number(payload.stepIdx) > observedStep + 1)) {
+        return { decision: 'deny', reason: '[AGY Engram] Transcript is behind this write. Retry after the next invocation.' };
+      }
+    }
+  }
+  if (!cursor.writeGate.locked) return { decision: 'allow' };
+
+  // Parallel writes before the first capsule count as one denial, never a breaker trip.
+  const pending = getLatestCompactionEntry(cursor)?.capsuleInjectedAtStep === null;
   const maxDenies = Number(cursor.writeGate.maxDenies) || Number(config.writeGateMaxDenies) || 3;
-  cursor.writeGate.denyCount = (Number(cursor.writeGate.denyCount) || 0) + 1;
+  cursor.writeGate.denyCount = pending ? 1 : (Number(cursor.writeGate.denyCount) || 0) + 1;
 
   if (cursor.writeGate.denyCount <= maxDenies) {
-    saveCursor(cursorPath, cursor);
+    store.saveCursor(convId, cursor);
     return {
       decision: 'deny',
-      reason: `[AGY Engram Write Gate ${cursor.writeGate.denyCount}/${maxDenies}] Context compaction occurred (epoch ${cursor.writeGate.lockedAtEpoch || cursor.compactionEpoch}). Reconcile the injected Ground-Truth Recovery Capsule against your compacted summary, then call \`engram_ack_rehydrate\` with \`confirmed_next_action\` (and \`summary_drift_notes\` if any details drifted) to unlock code writes.`,
+      reason: `[AGY Engram Write Gate ${cursor.writeGate.denyCount}/${maxDenies}] Context compaction occurred (epoch ${cursor.writeGate.lockedAtEpoch || cursor.compactionEpoch}). ${pending ? 'Call engram_rehydrate or wait for the next capsule. ' : ''}Reconcile the Ground-Truth Recovery Capsule against your compacted summary, then call \`engram_ack_rehydrate\` with conversation_id=${convId}, recovery_id=${cursor.writeGate.recoveryId} and \`confirmed_next_action\` (and \`summary_drift_notes\` if any details drifted) to unlock code writes.`,
     };
   }
 
@@ -401,188 +347,124 @@ function handlePreToolUse(payload, context, config, storeOpts) {
   if (latestComp) {
     latestComp.breakerTrippedAtStep = resolveToolStepIndex(payload, cursor, 2);
   }
-  saveCursor(cursorPath, cursor);
+  store.saveCursor(convId, cursor);
 
-  try {
-    const store = openStore(context.rawRoot, storeOpts);
-    try {
-      store.markBreakerTripped({
-        conversation_id: convId,
-        epoch: cursor.writeGate.lockedAtEpoch || cursor.compactionEpoch,
-      });
-    } finally {
-      store.close();
-    }
-  } catch {
-    // Fail-open even if DB update fails
-  }
-
+  if (cursor.writeGate.eventId) store.markBreakerTripped(cursor.writeGate.eventId);
   return { decision: 'allow' };
 }
 
-function handlePostToolUse(payload, context, config, storeOpts) {
-  const convId = String(payload?.conversationId || '');
-  const cursorPath = resolveCursorPath(payload, context);
-  const toolCall = payload?.toolCall || {};
-  const rawName = String(toolCall.name || '');
-  const logicalName = resolveLogicalToolName(toolCall);
-  const toolArgs = toolCall.args || {};
+function handlePostToolUse(payload, store, cursor) {
+  const { context } = store;
+  const convId = cursor.conversationId;
+  const { name: logicalName, args: toolArgs } = resolveTool(payload.toolCall);
   const stepIdx = Number(payload?.stepIdx) || 0;
   const hasError = Boolean(payload?.error);
 
-  // Immediate write-gate unlock on engram_ack_rehydrate success
+  // Only refine the step of an ACK already committed by the MCP server.
   if (/(?:^|_)engram_ack_rehydrate$/i.test(logicalName) && !hasError) {
-    const cursor = loadCursor(cursorPath, convId, config);
-    cursor.writeGate.locked = false;
-    cursor.writeGate.denyCount = 0;
-    cursor.stopNudgeCount = 0;
-    const latestComp = getLatestCompactionEntry(cursor);
-    if (latestComp) {
-      latestComp.ackedAtStep = resolveToolStepIndex(payload, cursor, 2);
+    const latest = getLatestCompactionEntry(cursor);
+    if (latest?.ackedAtStep != null && toolArgs.recovery_id === cursor.writeGate.recoveryId && stepIdx > 0) {
+      latest.ackedAtStep = stepIdx;
+      store.refineNextActionStep(convId, stepIdx, redactSensitive(toolArgs.confirmed_next_action ?? '').trim(), latest.epoch);
+      store.saveCursor(convId, cursor);
     }
-    saveCursor(cursorPath, cursor);
     return {};
   }
-
   if (/(?:^|_)engram_checkpoint$/i.test(logicalName) && !hasError) {
-    const cursor = loadCursor(cursorPath, convId, config);
+    if (stepIdx > 0 && toolArgs.next_action !== undefined) {
+      store.refineNextActionStep(convId, stepIdx, redactSensitive(toolArgs.next_action ?? ''));
+    }
     cursor.lastCheckpointStep = Math.max(cursor.lastCheckpointStep || 0, stepIdx);
     cursor.codeWritesSinceCheckpoint = 0;
-    cursor.stopNudgeCount = 0;
-    saveCursor(cursorPath, cursor);
+    store.saveCursor(convId, cursor);
     return {};
   }
-
-  if (/(?:^|_)engram_task$/i.test(logicalName) && !hasError) {
-    const cursor = loadCursor(cursorPath, convId, config);
-    cursor.stopNudgeCount = 0;
-    saveCursor(cursorPath, cursor);
-    return {};
-  }
-
-  if (!CODE_WRITE_TOOLS.has(rawName) && rawName !== 'run_command') {
-    return {};
-  }
-
+  if (!CODE_WRITE_TOOLS.has(logicalName) && logicalName !== 'run_command') return {};
   const baseCwd = resolveWorkspaceFromPayload(payload);
-  const targetPaths = CODE_WRITE_TOOLS.has(rawName)
-    ? extractToolTargetPaths(rawName, toolArgs, baseCwd)
+  const targetPaths = CODE_WRITE_TOOLS.has(logicalName)
+    ? extractToolTargetPaths(logicalName, toolArgs, baseCwd)
     : [];
-  const command = rawName === 'run_command'
-    ? String(toolArgs.CommandLine ?? toolArgs.command ?? '').slice(0, 240)
+  const command = logicalName === 'run_command'
+    ? String(toolArgs.CommandLine ?? toolArgs.command ?? '')
     : null;
 
-  const cursor = loadCursor(cursorPath, convId, config);
-  if (CODE_WRITE_TOOLS.has(rawName) && !hasError) {
+  if (CODE_WRITE_TOOLS.has(logicalName) && !hasError) {
     cursor.codeWritesSinceCheckpoint = (Number(cursor.codeWritesSinceCheckpoint) || 0) + 1;
     cursor.totalCodeWrites = (Number(cursor.totalCodeWrites) || 0) + 1;
   }
 
   const shouldRefreshGit =
-    (CODE_WRITE_TOOLS.has(rawName) && cursor.totalCodeWrites > 0 && cursor.totalCodeWrites % 5 === 0) ||
+    (CODE_WRITE_TOOLS.has(logicalName) && cursor.totalCodeWrites > 0 && cursor.totalCodeWrites % 5 === 0) ||
     (command && TEST_OR_COMMIT_CMD_RE.test(command));
 
-  const store = openStore(context.rawRoot, storeOpts);
-  try {
-    let gitHead = store.getMeta('git_head', null);
-    if (shouldRefreshGit) {
-      const gitInfo = probeGitState(context.rawRoot);
-      if (gitInfo.isGitRepo) {
-        if (gitInfo.head) {
-          gitHead = gitInfo.head;
-          store.setMeta('git_head', gitInfo.head);
-        }
-        if (gitInfo.branch) {
-          store.setMeta('current_branch', gitInfo.branch);
-          try {
-            updateRegistry(context, { gitBranch: gitInfo.branch });
-          } catch {
-            // Best-effort
-          }
-        }
-        store.setMeta('git_status', gitInfo.statusShort || '');
+  let gitHead = store.getMeta('git_head', null);
+  if (shouldRefreshGit) {
+    const gitInfo = probeGitState(context.rawRoot);
+    if (gitInfo.isGitRepo) {
+      if (gitInfo.head) {
+        gitHead = gitInfo.head;
+        store.setMeta('git_head', gitInfo.head);
       }
+      if (gitInfo.branch) {
+        store.setMeta('current_branch', gitInfo.branch);
+        try {
+          updateRegistry(context, { gitBranch: gitInfo.branch });
+        } catch {
+          // Best-effort
+        }
+      }
+      store.setMeta('git_status', gitInfo.statusShort || '');
     }
-
-    store.recordAutoTrace({
-      conversation_id: convId,
-      step_idx: stepIdx,
-      tool_name: rawName,
-      paths: targetPaths,
-      command,
-      ok: !hasError,
-      error_summary: hasError ? String(payload.error).slice(0, 400) : null,
-      git_head: gitHead,
-    });
-  } finally {
-    store.close();
   }
 
-  saveCursor(cursorPath, cursor);
+  store.recordAutoTrace({
+    conversation_id: convId,
+    step_idx: stepIdx,
+    tool_name: logicalName,
+    paths: targetPaths,
+    command,
+    ok: !hasError,
+    error_summary: hasError ? String(payload.error) : null,
+    git_head: gitHead,
+  });
+
+  store.saveCursor(convId, cursor);
   return {};
 }
 
-function handleStop(payload, context, config, storeOpts) {
-  if (
-    payload?.terminationReason !== 'NO_TOOL_CALL' ||
-    payload?.continuationActive !== false ||
-    payload?.fullyIdle !== true
-  ) {
+function handleStop(store, config, cursor) {
+  const convId = cursor.conversationId;
+  if (store.getAllMeta(convId).autonomous_mode !== 'true') return {};
+  const activeTasks = store.listTasks({ includeArchived: false, limit: -1 });
+  const unfinished = activeTasks.filter(t => t.status === 'pending' || t.status === 'in_progress');
+  if (!unfinished.length) return {};
+  const taskSignature = activeTasks
+    .map((t) => `${t.id}:${t.status}:${t.verified_by || ''}`)
+    .sort()
+    .join('|');
+  if (cursor.lastTaskSignature && cursor.lastTaskSignature !== taskSignature) {
+    cursor.stopNudgeCount = 0;
+  }
+  cursor.lastTaskSignature = taskSignature;
+
+  const maxNudges = Number(config.stopMaxNudges) || 2;
+  if (cursor.stopNudgeCount >= maxNudges) {
+    store.saveCursor(convId, cursor);
     return {};
   }
 
-  if (!storeExists(context.rawRoot, storeOpts)) {
-    return {};
-  }
+  cursor.stopNudgeCount += 1;
+  store.saveCursor(convId, cursor);
 
-  const store = openStore(context.rawRoot, { ...storeOpts, registerWorkspace: false });
-  try {
-    if (store.getMeta('autonomous_mode') !== 'true') {
-      return {};
-    }
+  const ready = store.getReadyTasks({ includeInProgress: true });
+  const nextHint = ready.length > 0
+    ? `Next ready task: ${ready[0].id} (${ready[0].title}).`
+    : 'Check blocked dependencies via `engram_task(action="ready")`.';
 
-    const activeTasks = store.listTasks({ includeArchived: false, limit: 200 });
-    const unfinished = activeTasks.filter(
-      (t) => t.status === 'pending' || t.status === 'in_progress'
-    );
-    if (unfinished.length === 0) {
-      return {};
-    }
-
-    const convId = String(payload?.conversationId || '');
-    const cursorPath = resolveCursorPath(payload, context);
-    const cursor = loadCursor(cursorPath, convId, config);
-
-    const taskSignature = activeTasks
-      .map((t) => `${t.id}:${t.status}:${t.updated_at}`)
-      .sort()
-      .join('|');
-    if (cursor.lastTaskSignature && cursor.lastTaskSignature !== taskSignature) {
-      cursor.stopNudgeCount = 0;
-    }
-    cursor.lastTaskSignature = taskSignature;
-
-    const maxNudges = Number(config.stopMaxNudges) || 2;
-    if (cursor.stopNudgeCount >= maxNudges) {
-      saveCursor(cursorPath, cursor);
-      return {};
-    }
-
-    cursor.stopNudgeCount += 1;
-    saveCursor(cursorPath, cursor);
-
-    const ready = store.getReadyTasks({ includeInProgress: true });
-    const nextHint = ready.length > 0
-      ? `Next ready task: ${ready[0].id} (${ready[0].title}).`
-      : 'Check blocked dependencies via `engram_task(action="ready")`.';
-
-    return {
-      decision: 'continue',
-      reason: `[AGY Engram Autonomous Guard ${cursor.stopNudgeCount}/${maxNudges}] autonomous_mode is enabled with ${unfinished.length} unfinished task(s). ${nextHint} Continue executing, or explicitly mark tasks done/blocked and set autonomous_mode=false via \`engram_checkpoint\` before stopping.`,
-    };
-  } finally {
-    store.close();
-  }
+  return {
+    decision: 'continue',
+    reason: `[AGY Engram Autonomous Guard ${cursor.stopNudgeCount}/${maxNudges}] autonomous_mode is enabled with ${unfinished.length} unfinished task(s). ${nextHint} Continue executing, or explicitly mark tasks done/blocked and set autonomous_mode=false via \`engram_checkpoint\` before stopping.`,
+  };
 }
 
 export function processHookPayload(payload, options = {}) {
@@ -597,19 +479,41 @@ export function processHookPayload(payload, options = {}) {
     const context = resolveWorkspaceContext(workspacePath, storeOpts);
     const config = loadConfig({ dataRoot: context.dataRoot });
 
-    switch (eventName) {
-      case 'SessionStart':
-        return handleSessionStart(payload, context, config, storeOpts);
-      case 'PreInvocation':
-        return handlePreInvocation(payload, context, config, storeOpts);
-      case 'PreToolUse':
-        return handlePreToolUse(payload, context, config, storeOpts);
-      case 'PostToolUse':
-        return handlePostToolUse(payload, context, config, storeOpts);
-      case 'Stop':
-        return handleStop(payload, context, config, storeOpts);
-      default:
-        return {};
+    const relay = Boolean((storeOpts.env || process.env).AGY_ENGRAM_RELAY_GEN);
+    const convId = String(payload.conversationId || '');
+    if (eventName === 'SessionStart') {
+      updateRegistry(context);
+      if (!storeExists(workspacePath, storeOpts)) return {};
+    } else if (eventName === 'PreToolUse') {
+      const scoped = scopeEngramCall(payload, context, relay);
+      if (scoped) return scoped;
+      if (!payload.transcriptPath && !storeExists(workspacePath, storeOpts)) return { decision: 'allow' };
+    } else if (eventName === 'Stop') {
+      if (relay || payload.terminationReason !== 'NO_TOOL_CALL' || payload.continuationActive !== false ||
+          payload.fullyIdle !== true || !storeExists(workspacePath, storeOpts)) return {};
+    } else if (!['PreInvocation', 'PostToolUse'].includes(eventName)) {
+      return {};
+    }
+
+    const store = openStore(workspacePath, { ...storeOpts, registerWorkspace: false });
+    try {
+      if (eventName === 'SessionStart') {
+        return store.hasActiveState(convId)
+          ? makeInjectSteps(buildColdStartSummary(store, { maxChars: config.coldStartMaxChars, conversationId: convId }))
+          : {};
+      }
+      return store.withTransaction(() => {
+        const raw = store.getCursor(convId) || loadCursor(resolveCursorPath(payload, context), convId, config);
+        const cursor = normalizeCursor(raw.conversationId === convId ? raw : null, convId, config);
+        switch (eventName) {
+          case 'PreInvocation': return handlePreInvocation(payload, store, config, cursor);
+          case 'PreToolUse': return handlePreToolUse(payload, store, config, cursor);
+          case 'PostToolUse': return handlePostToolUse(payload, store, cursor);
+          case 'Stop': return handleStop(store, config, cursor);
+        }
+      });
+    } finally {
+      store.close();
     }
   } catch {
     return {};

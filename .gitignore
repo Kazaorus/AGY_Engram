@@ -3,3 +3,25 @@ node_modules/
 Thumbs.db
 *.log
 .tmp/
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local memory, transcripts and manual test evidence
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite*-wal
+*.sqlite*-shm
+transcript*.jsonl
+relay-logs/
+/docs/local/

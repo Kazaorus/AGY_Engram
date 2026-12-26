@@ -121,17 +121,53 @@ function fitSection(header, lines, budget) {
   return kept.join('\n');
 }
 
+function provenance(item) {
+  const fields = [`source=${item.source}`];
+  if (item.source_step != null) fields.push(`step=${item.source_step}`);
+  if (item.valid_until) fields.push(`until=${item.valid_until}`);
+  if (item.verified_at) fields.push(`verified=${item.verified_at}`);
+  if (item.git_head) fields.push(`git=${item.git_head}`);
+  return `[${fields.join(' ')}]`;
+}
+
+// Rank the full active set before applying display limits. Ties keep newest-first order.
+function rankMemories(store, tasks, modifiedFiles, branch, conversationId) {
+  const active = tasks.filter(t => t.status === 'in_progress' || t.status === 'blocked');
+  const priorities = new Set(active.map(t => t.id));
+  const dependencies = new Set(active.flatMap(t => t.depends_on));
+  const byId = new Map(tasks.map(t => [t.id, t]));
+  for (const id of dependencies) {
+    for (const dep of byId.get(id)?.depends_on || []) dependencies.add(dep);
+  }
+  const fileKey = file => {
+    const absolute = path.resolve(store.context.rawRoot, file);
+    return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
+  };
+  const touched = new Set(modifiedFiles.map(fileKey));
+  const score = item => {
+    let value = priorities.has(item.task_id) ? 16 : dependencies.has(item.task_id) ? 8 : 0;
+    if ((item.related_files || item.affected_files).some(f => touched.has(fileKey(f)))) value += 4;
+    if (branch && item.branch === branch) value += 2;
+    if (conversationId && item.source_conversation === conversationId) value++;
+    return value;
+  };
+  return (items, limit) => items.map(item => ({ item, score: score(item) }))
+    .sort((a, b) => b.score - a.score).slice(0, limit).map(entry => entry.item);
+}
+
 export function buildRecoveryCapsule(store, options = {}) {
   const maxChars = Math.max(500, Number(options.maxChars) || DEFAULT_CONFIG.capsuleMaxChars);
   const maxPinnedInvariants = Number(options.maxPinnedInvariants) || DEFAULT_CONFIG.maxPinnedInvariants;
   const includeGit = options.includeGit !== false;
   const traceLimit = Math.max(1, Number(options.includeTraceLimit) || 15);
 
-  const meta = store.getAllMeta();
+  const conversationId = options.conversationId || null;
+  const meta = store.getAllMeta(conversationId);
+  const cursor = conversationId ? store.getCursor(conversationId) : null;
   const latestCompaction = store.getLatestCompactionEvent(options.conversationId || null);
   const compactionEpoch = options.compactionEpoch !== undefined
     ? Number(options.compactionEpoch)
-    : (latestCompaction?.epoch ?? Number(meta.last_ack_epoch || 0));
+    : (cursor?.compactionEpoch ?? latestCompaction?.epoch ?? Number(meta.last_ack_epoch || 0));
 
   const gitInfo = includeGit
     ? probeGitState(store.context.rawRoot)
@@ -144,89 +180,101 @@ export function buildRecoveryCapsule(store, options = {}) {
 
   const branch = gitInfo.branch || meta.current_branch || 'n/a';
   const gitHead = gitInfo.head || meta.git_head || 'n/a';
-  const statusShort = gitInfo.statusShort || meta.git_status || '';
+  const statusShort = gitInfo.statusShort ?? '';
 
-  const invariants = store.listInvariants({ activeOnly: true, limit: maxPinnedInvariants });
-  const allActiveTasks = store.listTasks({ includeArchived: false, limit: 200 });
+  const invariants = store.listInvariants({ limit: -1 });
+  const rules = invariants.map(inv => `- [${inv.pinned ? 'PINNED' : 'RULE'}][${inv.id}][${inv.scope}]${provenance(inv)} ${inv.content}`);
+  const rulePage = offset => {
+    const lines = [];
+    let used = 0;
+    for (const line of rules.slice(offset, offset + maxPinnedInvariants)) {
+      // Explicit page reads may exceed the injection budget for one indivisible rule.
+      if (lines.length && used + line.length + 100 > maxChars) break;
+      lines.push(line);
+      used += line.length + 1;
+    }
+    const end = offset + lines.length;
+    if (end < rules.length) lines.push(`Next: engram_rehydrate(invariant_offset=${end})`);
+    return lines.join('\n') || '(no more invariants)';
+  };
+  if (Number.isSafeInteger(options.invariantOffset) && options.invariantOffset >= 0) {
+    return rulePage(options.invariantOffset);
+  }
+
+  const allActiveTasks = store.listTasks({ includeArchived: false, limit: -1 });
   const inProgressTasks = allActiveTasks.filter((t) => t.status === 'in_progress');
   const doneTasks = allActiveTasks
     .filter((t) => t.status === 'done')
     .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  const blocked = allActiveTasks.filter(t => t.status === 'blocked');
   const pendingOrInProgressCount = allActiveTasks.filter(
     (t) => t.status === 'pending' || t.status === 'in_progress'
   ).length;
   const readyTasks = store.getReadyTasks({ includeInProgress: false });
-  const failures = store.listFailures({ activeOnly: true, limit: 25 });
-  const decisions = store.listDecisions({ activeOnly: true, limit: 25 });
-  const recentTraces = store.listAutoTrace({ limit: traceLimit });
-  const modifiedFiles = store.getModifiedFilesFromTrace({ limit: 25 });
+  const recentTraces = store.listAutoTrace({ limit: traceLimit, conversationId });
+  const modifiedFiles = store.getModifiedFilesFromTrace({ limit: 25, conversationId });
 
-  // --- P0: Recovery Protocol Header & Initial Goal (never truncated) ---
-  const p0Lines = [
-    '=== AGY ENGRAM GROUND-TRUTH RECOVERY CAPSULE ===',
-    `Workspace: ${store.context.canonicalRoot} (${store.context.workspaceId})`,
-    `Compaction Epoch: ${compactionEpoch} | Branch: ${branch} | Git HEAD: ${gitHead}`,
-  ];
-  if (meta.initial_goal) {
-    p0Lines.push(`Initial Goal: ${meta.initial_goal}`);
+  const rank = rankMemories(store, allActiveTasks, modifiedFiles, branch, conversationId);
+  const failures = rank(store.listFailures({ limit: -1 }), 25);
+  const decisions = rank(store.listDecisions({ limit: -1 }), 12);
+
+  // Reserve the protocol, next step and overflow notice before admitting whole rules.
+  const p0Lines = ['=== AGY ENGRAM GROUND-TRUTH RECOVERY CAPSULE ==='];
+  if (conversationId) p0Lines.push(`conversation_id=${conversationId}`);
+  if (options.writeGateLocked ?? cursor?.writeGate.locked) {
+    p0Lines.push(`ACTION REQUIRED: Reconcile, then call engram_ack_rehydrate with conversation_id, recovery_id=${cursor?.writeGate.recoveryId || 'n/a'} and confirmed_next_action.`);
   }
+  const next = meta.next_action ? `- Next Action: ${truncateLine(meta.next_action, Math.min(400, Math.floor(maxChars / 6)))}` : '';
+  const p1 = ['## P1: Invariants & Red Lines'];
+  const overflow = n => `- ${rules.length - n} omitted. Call engram_rehydrate(invariant_offset=${n}).`;
+  const reserved = next.length + p1[0].length + (rules.length ? overflow(0).length : 16) + 20;
+  const addHeader = line => {
+    const available = maxChars - reserved - p0Lines.join('\n').length - 1;
+    if (available > 24) p0Lines.push(truncateLine(line, available));
+  };
+  addHeader(`Workspace: ${store.context.canonicalRoot} (${store.context.workspaceId})`);
+  addHeader(`Compaction Epoch: ${compactionEpoch} | Branch: ${branch} | Git HEAD: ${gitHead}`);
   if (options.rewindInfo) {
-    p0Lines.push(
-      `REWIND DETECTED: Conversation rewound from step ${options.rewindInfo.fromStep} to step ${options.rewindInfo.toStep}. Re-injected Ground-Truth capsule for compaction epoch ${compactionEpoch}.`
-    );
+    addHeader(`REWIND DETECTED: Conversation rewound from step ${options.rewindInfo.fromStep} to step ${options.rewindInfo.toStep}.`);
   }
-  if (options.writeGateLocked) {
-    p0Lines.push(
-      'ACTION REQUIRED: Context compaction detected. Reconcile this Ground-Truth capsule against your compacted summary, note any dropped details, and call `engram_ack_rehydrate` to unlock code writes.'
-    );
+  const goal = options.goal ?? meta.initial_goal;
+  if (goal) addHeader(`Initial Goal: ${truncateLine(goal, 1200)}`);
+  if (options.relayAdvisory ?? (compactionEpoch >= 2 && pendingOrInProgressCount > 0)) {
+    addHeader('[RELAY_ADVISORY] Multiple compactions with unfinished work. Consider a fresh-context relay.');
   }
-  const shouldRelayAdvise = options.relayAdvisory ?? (compactionEpoch >= 2 && pendingOrInProgressCount > 0);
-  if (shouldRelayAdvise) {
-    p0Lines.push(
-      '[RELAY_ADVISORY] Multiple compactions occurred with unfinished tasks remaining. Consider offloading heavy subtasks to fresh subagents or running `scripts/agy-relay.mjs` for fresh-context relay.'
-    );
+  const header = p0Lines.join('\n');
+  let n = 0;
+  let used = header.length + reserved;
+  for (const line of rules.slice(0, maxPinnedInvariants)) {
+    if (used + line.length + 1 > maxChars) break;
+    p1.push(line);
+    used += line.length + 1;
+    n++;
   }
-  const p0Section = p0Lines.join('\n');
-
-  // --- P1: Pinned Invariants & Red Lines (up to 15, zero truncation of content) ---
-  let p1Section = '';
-  if (invariants.length > 0) {
-    const invLines = invariants.map((inv) => {
-      const tag = inv.pinned ? 'PINNED' : 'RULE';
-      return `- [${tag}][${inv.id}][${inv.scope}] ${inv.content}`;
-    });
-    p1Section = `## P1: Invariants & Red Lines (${invariants.length})\n${invLines.join('\n')}`;
-  } else {
-    p1Section = '## P1: Invariants & Red Lines\n- (none recorded)';
-  }
-
-  const sections = [p0Section, p1Section];
+  if (n < rules.length) p1.push(overflow(n));
+  if (!rules.length) p1.push('- (none recorded)');
+  const sections = [header, p1.join('\n')];
+  if (next) sections.push(next);
   let currentLength = sections.join('\n\n').length;
-
-  // Absolute ceiling safety guard only if P0+P1 alone exceed maxChars
-  if (currentLength > maxChars) {
-    return sections.join('\n\n').slice(0, maxChars);
-  }
-
   let budgetExhausted = false;
-  const appendSection = (header, lines) => {
+  const appendSection = (header, lines, share = 1) => {
     if (budgetExhausted || !lines || lines.length === 0) return false;
     const separatorLen = 2; // '\n\n'
-    const budget = maxChars - currentLength - separatorLen;
+    const budget = Math.floor((maxChars - currentLength - separatorLen) * share);
     if (budget <= 0) {
-      budgetExhausted = true;
+      budgetExhausted = share === 1;
       return false;
     }
     const fitted = fitSection(header, lines, budget);
     if (!fitted) {
-      budgetExhausted = true;
+      budgetExhausted = share === 1;
       return false;
     }
     sections.push(fitted);
     currentLength += separatorLen + fitted.length;
     const fullyFitted = fitted === `${header}\n${lines.join('\n')}`;
     if (!fullyFitted) {
-      budgetExhausted = true;
+      budgetExhausted = share === 1;
     }
     return fullyFitted;
   };
@@ -236,8 +284,8 @@ export function buildRecoveryCapsule(store, options = {}) {
   if (meta.active_focus) {
     p2Lines.push(`- Active Focus: ${truncateLine(meta.active_focus, 400)}`);
   }
-  if (meta.next_action) {
-    p2Lines.push(`- Next Action: ${truncateLine(meta.next_action, 400)}`);
+  for (const t of blocked) {
+    p2Lines.push(`- [blocked] ${t.id}: ${truncateLine(t.title, 180)} | ${truncateLine(t.notes, 180)}`);
   }
   for (const t of inProgressTasks) {
     const notePart = t.notes ? ` | notes: ${truncateLine(t.notes, 180)}` : '';
@@ -246,19 +294,23 @@ export function buildRecoveryCapsule(store, options = {}) {
   appendSection('## P2: Active Focus & In-Progress Tasks', p2Lines);
 
   // --- P3: Verified Completed Checklist ---
-  const p3Lines = doneTasks.slice(0, 15).map((t) => {
+  const p3Lines = doneTasks.filter(t => t.verified_by?.trim()).slice(0, 15).map((t) => {
     const verifyPart = t.verified_by ? ` (verified: ${truncateLine(t.verified_by, 160)})` : '';
     return `- [done] ${t.id}: ${truncateLine(t.title, 180)}${verifyPart}`;
   });
-  appendSection('## P3: Verified Completed Tasks', p3Lines);
+  // A long completed checklist should not crowd out the next task's constraints.
+  const completionShare = failures.length || decisions.length ? 0.4 : 1;
+  appendSection('## P3: Verified Completed Tasks', p3Lines, completionShare);
+  appendSection('## P3: Unverified completions', doneTasks.filter(t => !t.verified_by?.trim())
+    .slice(0, 8).map(t => `- [unverified] ${t.id}: ${truncateLine(t.title, 180)}`), completionShare);
 
   // --- P4: Failures & Rejected Approaches Ledger ---
   const p4Lines = failures.map((f) => {
     const unlessPart = f.do_not_retry_unless ? ` | Do not retry unless: ${truncateLine(f.do_not_retry_unless, 160)}` : '';
     const filesPart = f.related_files.length ? ` | files: ${f.related_files.slice(0, 4).join(', ')}` : '';
-    return `- [${f.id}] Approach: ${truncateLine(f.approach, 160)} | Failed: ${truncateLine(f.why_failed, 200)}${unlessPart}${filesPart}`;
+    return `- [${f.id}]${provenance(f)} Approach: ${truncateLine(f.approach, 160)} | Failed: ${truncateLine(f.why_failed, 200)}${unlessPart}${filesPart}`;
   });
-  appendSection('## P4: Failures & Rejected Approaches', p4Lines);
+  appendSection('## P4: Failures & Rejected Approaches', p4Lines, decisions.length ? 0.5 : 1);
 
   // --- P5: Mechanical Ground Truth & Decision Freshness ---
   const p5Lines = [];
@@ -277,14 +329,18 @@ export function buildRecoveryCapsule(store, options = {}) {
       p5Lines.push(`- Cmd [${outcome}]: ${truncateLine(tr.command, 160)}${errPart}`);
     }
   }
-  for (const dec of decisions.slice(0, 12)) {
+  for (const dec of decisions) {
     const freshness = checkDecisionFreshness(dec, store.context.rawRoot);
-    const staleTag = freshness.stale
-      ? ` [STALE: ${freshness.staleFiles.map((s) => `${s.file}(${s.reason})`).join(', ')} - re-read required]`
-      : '';
+    const reasons = freshness.staleFiles.map(s => `${s.file}(${s.reason})`);
+    if (dec.git_head && gitHead !== 'n/a') {
+      const recorded = dec.git_head.toLowerCase();
+      const current = gitHead.toLowerCase();
+      if (!recorded.startsWith(current) && !current.startsWith(recorded)) reasons.unshift('Git HEAD changed');
+    }
+    const staleTag = reasons.length ? ` [STALE: ${reasons.join(', ')} - re-read required]` : '';
     const filesPart = dec.affected_files.length ? ` [${dec.affected_files.slice(0, 4).join(', ')}]` : '';
     p5Lines.push(
-      `- Decision [${dec.id}]${filesPart}: ${truncateLine(dec.decision, 180)} — ${truncateLine(dec.rationale, 180)}${staleTag}`
+      `- Decision [${dec.id}]${staleTag}${provenance(dec)}${filesPart}: ${truncateLine(dec.decision, 180)} — ${truncateLine(dec.rationale, 180)}`
     );
   }
   appendSection('## P5: Mechanical Ground Truth & Freshness Check', p5Lines);
@@ -303,11 +359,14 @@ export function buildRecoveryCapsule(store, options = {}) {
 
 export function buildColdStartSummary(store, options = {}) {
   const maxChars = Math.max(400, Number(options.maxChars) || DEFAULT_CONFIG.coldStartMaxChars);
-  const meta = store.getAllMeta();
-  const invariants = store.listInvariants({ activeOnly: true, limit: 10 });
+  const meta = store.getAllMeta(options.conversationId);
+  const invariants = store.listInvariants({ limit: -1 });
+  const blocked = store.listTasks({ status: 'blocked', limit: 8 });
   const inProgress = store.listTasks({ status: 'in_progress', limit: 8 });
   const ready = store.getReadyTasks({ includeInProgress: false }).slice(0, 8);
-  const failures = store.listFailures({ activeOnly: true, limit: 5 });
+  const files = store.getModifiedFilesFromTrace({ limit: 25, conversationId: options.conversationId });
+  const rank = rankMemories(store, store.listTasks({ limit: -1 }), files, meta.current_branch, options.conversationId);
+  const failures = rank(store.listFailures({ limit: -1 }), 5);
 
   const headerLines = [
     '=== AGY ENGRAM COLD-START SUMMARY ===',
@@ -335,20 +394,30 @@ export function buildColdStartSummary(store, options = {}) {
     }
   };
 
-  appendBlock(
-    `Pinned Invariants (${invariants.length}):`,
-    invariants.map((inv) => `- [${inv.id}] ${inv.content}`)
-  );
+  if (invariants.length) {
+    const block = [`Active Invariants (${invariants.length}):`];
+    for (const inv of invariants) {
+      const line = `- [${inv.id}]${provenance(inv)} ${inv.content}`;
+      if (block.length > 10 || currentLength + block.join('\n').length + line.length + 80 > maxChars) {
+        block.push(`More: engram_rehydrate(invariant_offset=${block.length - 1})`);
+        break;
+      }
+      block.push(line);
+    }
+    sections.push(block.join('\n'));
+    currentLength += sections.at(-1).length + 2;
+  }
 
   const taskLines = [
     ...inProgress.map((t) => `- [in_progress] ${t.id}: ${truncateLine(t.title, 140)}`),
+    ...blocked.map(t => `- [blocked] ${t.id}: ${truncateLine(t.title, 140)}`),
     ...ready.map((t) => `- [ready] ${t.id}: ${truncateLine(t.title, 140)}`),
   ];
   appendBlock('Active / Ready Tasks:', taskLines);
 
   appendBlock(
     `Active Failures (${failures.length}):`,
-    failures.map((f) => `- [${f.id}] ${truncateLine(f.approach, 120)} -> ${truncateLine(f.why_failed, 140)}`)
+    failures.map((f) => `- [${f.id}]${provenance(f)} ${truncateLine(f.approach, 120)} -> ${truncateLine(f.why_failed, 140)}`)
   );
 
   const output = sections.join('\n\n');

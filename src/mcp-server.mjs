@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildRecoveryCapsule } from './capsule.mjs';
 import { loadConfig } from './paths.mjs';
-import { openStore } from './store.mjs';
+import { MEMORY_SOURCES, openStore, redactSensitive } from './store.mjs';
 
 export const SERVER_INFO = Object.freeze({
   name: 'agy-engram',
@@ -11,6 +11,17 @@ export const SERVER_INFO = Object.freeze({
 });
 
 export const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
+
+const sourceStep = { type: 'integer', minimum: 0, description: 'Tool step supplied by the host when available.' };
+const memoryProperties = {
+  source: { type: 'string', enum: MEMORY_SOURCES, description: 'Use user only for explicit instructions. Defaults to unknown.' },
+  valid_until: { type: 'string', format: 'date-time', description: 'Optional expiry, ISO 8601 with time zone.' },
+  supersedes: { type: 'string', description: 'ID of a different record of the same kind to replace permanently.' },
+  verified_at: { type: 'string', format: 'date-time' },
+  git_head: { type: 'string', description: 'Git revision at verification, 7–64 hexadecimal digits.' },
+  task_id: { type: 'string', description: 'Related task ID for selective recall.' },
+  branch: { type: 'string' },
+};
 
 export const TOOL_DEFINITIONS = Object.freeze([
   {
@@ -21,6 +32,8 @@ export const TOOL_DEFINITIONS = Object.freeze([
       type: 'object',
       properties: {
         workspace_path: { type: 'string', description: 'Optional target workspace path; defaults to process cwd.' },
+        conversation_id: { type: 'string', description: 'Scope session fields to this conversation.' },
+        source_step: sourceStep,
         focus: { type: 'string', description: 'Current high-level working focus.' },
         next_action: { type: 'string', description: 'Exact next step anchor for resumption.' },
         autonomous_mode: { type: 'boolean', description: 'Enable or disable autonomous Stop-hook continuation guard.' },
@@ -38,7 +51,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
                   id: { type: 'string' },
                   content: { type: 'string' },
                   scope: { type: 'string' },
-                  source: { type: 'string', enum: ['user', 'test', 'discovery'] },
+                  ...memoryProperties,
                   pinned: { type: 'boolean' },
                 },
                 required: ['content'],
@@ -70,6 +83,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
             type: 'object',
             properties: {
               id: { type: 'string' },
+              ...memoryProperties,
               approach: { type: 'string' },
               why_failed: { type: 'string' },
               do_not_retry_unless: { type: 'string' },
@@ -85,6 +99,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
             type: 'object',
             properties: {
               id: { type: 'string' },
+              ...memoryProperties,
               decision: { type: 'string' },
               rationale: { type: 'string' },
               affected_files: { type: 'array', items: { type: 'string' } },
@@ -108,7 +123,9 @@ export const TOOL_DEFINITIONS = Object.freeze([
         content: { type: 'string', description: 'Invariant text (required for action="add").' },
         id: { type: 'string', description: 'Invariant ID (required for action="retire", optional for "add").' },
         scope: { type: 'string', description: 'Optional scope label (e.g. "global", "auth").' },
-        source: { type: 'string', enum: ['user', 'test', 'discovery'], description: 'Origin of the constraint.' },
+        conversation_id: { type: 'string' },
+        source_step: sourceStep,
+        ...memoryProperties,
         pinned: { type: 'boolean', description: 'Whether the invariant is pinned in P1 (default true).' },
         reason: { type: 'string', description: 'Retirement rationale (used with action="retire").' },
       },
@@ -142,11 +159,13 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'engram_rehydrate',
     description:
-      'Fetch the deterministic <=3000-token Ground-Truth recovery capsule including invariants, focus, verified completions, failures, decisions with [STALE] checks, and ready tasks.',
+      'Fetch the character-budgeted Ground-Truth recovery capsule including invariants, focus, verified completions, failures, decisions with [STALE] checks, and ready tasks.',
     inputSchema: {
       type: 'object',
       properties: {
         workspace_path: { type: 'string', description: 'Optional target workspace path; defaults to process cwd.' },
+        conversation_id: { type: 'string', description: 'Restore this conversation, including its pending recovery ID.' },
+        invariant_offset: { type: 'integer', minimum: 0, description: 'Fetch a page of complete invariants starting at this zero-based offset.' },
         include_trace_limit: { type: 'number', description: 'Max recent auto_trace records to consider (default 15).' },
         include_git: { type: 'boolean', description: 'Whether to probe live git status/branch/HEAD (default true).' },
         max_chars: { type: 'number', description: 'Optional capsule character budget override (default 10500).' },
@@ -164,20 +183,22 @@ export const TOOL_DEFINITIONS = Object.freeze([
         workspace_path: { type: 'string', description: 'Optional target workspace path; defaults to process cwd.' },
         summary_drift_notes: { type: 'string', description: 'Optional notes on details dropped or drifted by compaction.' },
         confirmed_next_action: { type: 'string', description: 'Verified next action after reconciling ground truth.' },
-        conversation_id: { type: 'string', description: 'Optional conversation identifier.' },
+        conversation_id: { type: 'string', description: 'Conversation ID from the capsule.' },
+        recovery_id: { type: 'string', description: 'Single-use recovery ID from the current capsule.' },
       },
-      required: ['confirmed_next_action'],
+      required: ['conversation_id', 'recovery_id', 'confirmed_next_action'],
       additionalProperties: false,
     },
   },
   {
     name: 'engram_search',
     description:
-      'Full-text search via SQLite FTS5 across archived tasks, historical decisions, retired invariants, failures, and auto_trace logs.',
+      'Full-text search across active and historical invariants, archived tasks, decisions, failures and auto_trace logs. Check memory_status before reuse.',
     inputSchema: {
       type: 'object',
       properties: {
         workspace_path: { type: 'string', description: 'Optional target workspace path; defaults to process cwd.' },
+        conversation_id: { type: 'string', description: 'Calling conversation, normally bound by the host.' },
         query: { type: 'string', description: 'Search query string.' },
         kind: { type: 'string', enum: ['task', 'decision', 'invariant', 'failure', 'trace'], description: 'Optional bucket filter.' },
         limit: { type: 'number', description: 'Max results to return (1-100, default 10).' },
@@ -204,6 +225,21 @@ function jsonResult(payload, isError = false) {
   return textResult(JSON.stringify(payload, null, 2), isError);
 }
 
+// Only free-text memory goes through redaction. Preserve identifiers and paths.
+function redactMemoryFields(value) {
+  if (Array.isArray(value)) return value.map(redactMemoryFields);
+  if (typeof value === 'string') return redactSensitive(value);
+  if (!value || typeof value !== 'object') return value;
+  const result = { ...value };
+  for (const key of ['focus', 'next_action', 'initial_goal', 'invariants_add', 'tasks_upsert',
+    'failures_add', 'decisions_add', 'content', 'title', 'notes', 'verified_by', 'reason',
+    'approach', 'why_failed', 'do_not_retry_unless', 'decision', 'rationale',
+    'summary_drift_notes', 'confirmed_next_action']) {
+    if (Object.hasOwn(result, key)) result[key] = redactMemoryFields(result[key]);
+  }
+  return result;
+}
+
 export function handleToolCall(name, rawArgs = {}, options = {}) {
   if (!TOOL_NAMES.has(name)) {
     const err = new Error(`Unknown tool: ${name}`);
@@ -215,7 +251,7 @@ export function handleToolCall(name, rawArgs = {}, options = {}) {
     return textResult('Error: tool arguments must be a JSON object.', true);
   }
 
-  const args = rawArgs || {};
+  const args = redactMemoryFields(rawArgs || {});
   const workspacePath = typeof args.workspace_path === 'string' && args.workspace_path.trim()
     ? args.workspace_path.trim()
     : (options.defaultWorkspacePath || process.cwd());
@@ -227,6 +263,8 @@ export function handleToolCall(name, rawArgs = {}, options = {}) {
     switch (name) {
       case 'engram_checkpoint': {
         const result = store.checkpoint({
+          conversation_id: args.conversation_id,
+          source_step: args.source_step,
           focus: args.focus,
           next_action: args.next_action,
           autonomous_mode: args.autonomous_mode,
@@ -249,13 +287,7 @@ export function handleToolCall(name, rawArgs = {}, options = {}) {
           if (typeof args.content !== 'string' || !args.content.trim()) {
             return textResult('Error: engram_pin(action="add") requires a non-empty "content" string.', true);
           }
-          const invariant = store.addInvariant({
-            id: args.id,
-            content: args.content,
-            scope: args.scope,
-            source: args.source,
-            pinned: args.pinned !== false,
-          });
+          const invariant = store.addInvariant(args);
           return jsonResult({ ok: true, action: 'add', invariant });
         }
 
@@ -322,6 +354,8 @@ export function handleToolCall(name, rawArgs = {}, options = {}) {
           : config.capsuleMaxChars;
         const capsule = buildRecoveryCapsule(store, {
           maxChars,
+          conversationId: args.conversation_id,
+          invariantOffset: args.invariant_offset,
           maxPinnedInvariants: config.maxPinnedInvariants,
           includeTraceLimit: args.include_trace_limit,
           includeGit: args.include_git !== false,
@@ -337,7 +371,8 @@ export function handleToolCall(name, rawArgs = {}, options = {}) {
           );
         }
         const ack = store.ackCompaction({
-          conversation_id: args.conversation_id || null,
+          conversation_id: args.conversation_id,
+          recovery_id: args.recovery_id,
           drift_notes: args.summary_drift_notes || '',
           confirmed_next_action: args.confirmed_next_action,
         });
@@ -364,6 +399,9 @@ export function handleToolCall(name, rawArgs = {}, options = {}) {
           kind: args.kind || null,
           limit: args.limit ?? 10,
         });
+        for (const hit of results) {
+          if (hit.source_conversation !== args.conversation_id) delete hit.source_conversation;
+        }
         return jsonResult({
           ok: true,
           query: args.query,

@@ -220,7 +220,7 @@ describe('Phase 1: paths, store, and capsule', () => {
         command: 'node --test tests/store.test.mjs',
         ok: true,
       });
-      store.recordCompactionEvent({
+      const recoveryId = store.recordCompactionEvent({
         conversation_id: 'conv-1',
         epoch: 1,
         signal: 'token_cliff',
@@ -228,13 +228,14 @@ describe('Phase 1: paths, store, and capsule', () => {
         tokens_after: 42000,
       });
       const ack = store.ackCompaction({
+        recovery_id: recoveryId,
         conversation_id: 'conv-1',
         drift_notes: 'Summary dropped WAL busy_timeout ordering detail.',
         confirmed_next_action: 'Proceed with capsule budget test.',
       });
       assert.equal(ack.epoch, 1);
-      assert.equal(store.getMeta('last_ack_epoch'), '1');
-      assert.equal(store.getMeta('next_action'), 'Proceed with capsule budget test.');
+      assert.equal(store.getConversationMeta('conv-1').last_ack_epoch, '1');
+      assert.equal(store.getConversationMeta('conv-1').next_action, 'Proceed with capsule budget test.');
 
       // FTS5 searches across archived task, decision, retired invariant, trace, and punctuation paths
       const taskHits = store.searchArchive('Initialize schema', { kind: 'task' });

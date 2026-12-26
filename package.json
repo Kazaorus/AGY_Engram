@@ -4,7 +4,7 @@
   "description": "Zero-dependency global Antigravity plugin for compaction-resilient memory and long-run autonomous execution.",
   "type": "module",
   "engines": {
-    "node": ">=22.5.0"
+    "node": "^22.16.0 || >=24.0.0"
   },
   "scripts": {
     "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.mjs"

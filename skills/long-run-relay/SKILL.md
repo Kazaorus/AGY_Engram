@@ -26,10 +26,9 @@ Before launching a full cross-session CLI relay, keep the main conversation lean
 
 When single-session compaction reaches `compactionEpoch >= 2` with unfinished tasks remaining—or when running unattended multi-hour execution—switch to fresh-context generations via `scripts/agy-relay.mjs`.
 
-Each generation starts a brand-new `agy` process with a **0-token clean context**, seeded with:
-- The deterministic AGY Engram Ground-Truth recovery capsule (`src/capsule.mjs`),
-- A bounded slice of `ready` tasks (`--tasks-per-gen`, default `2`),
-- A strict stop contract: complete and verify the slice, update `engram_task` and `engram_checkpoint`, then exit cleanly so the next generation starts fresh.
+Each generation launches a new `agy` process with a recovery capsule and a bounded slice of ready tasks. The child receives `AGY_ENGRAM_RELAY_GEN`. Relay owns the stop decision, so the interactive Stop hook does not extend the generation. Verify the slice, update tasks and save a checkpoint before exiting.
+
+An explicit `--goal` takes precedence over `--goal-file` and the saved goal. A dry run reads an existing store in preview mode or uses an in-memory database. It does not start `agy`, save the prompt or enable autonomy. The preview can contain private workspace context.
 
 ### Command Reference
 
@@ -50,9 +49,7 @@ node scripts/agy-relay.mjs \
   --tasks-per-gen 2 \
   --gen-timeout-min 25 \
   --max-stall-gens 2 \
-  --max-failures 3 \
-  --model "pro" \
-  --yolo
+  --max-failures 3
 ```
 
 **Windows (PowerShell):**
@@ -72,25 +69,28 @@ node scripts/agy-relay.mjs `
   --tasks-per-gen 2 `
   --gen-timeout-min 25 `
   --max-stall-gens 2 `
-  --max-failures 3 `
-  --model "pro" `
-  --yolo
+  --max-failures 3
 ```
 
 If `agy` is not on your `PATH`, pass `--agy-bin "/path/to/agy"` (or `--agy-bin "C:\path\to\agy.exe"` on Windows, or set the `AGY_BIN` environment variable).
 
-### Safety Circuit Breakers & Exit Codes
+Use `--model` to request a model supported by your CLI. The optional `--yolo` flag passes `--dangerously-skip-permissions` to the child. Review the target workspace and permissions before any unattended run.
+
+### Progress and exit codes
+
+Relay counts the entire task graph. A new task, a change to task status or verification evidence, changed checkpoint content, or a new Git commit counts as progress. Refreshing a timestamp or repeating a checkpoint does not reset the stall counter.
 
 | Exit Code | Status | Meaning |
 | :--- | :--- | :--- |
-| `0` | `COMPLETED` | All workspace tasks are `done` or `archived`. |
-| `2` | `STALLED` | Reached `--max-stall-gens` consecutive clean generations with no task progress, no new `checkpoint`, and no new Git commit—or no `ready` tasks remain while unfinished/blocked tasks exist. |
-| `3` | `ERROR_LIMIT` | Reached `--max-failures` consecutive process failures or generation timeouts. |
+| `0` | `COMPLETED` | All tasks are done or archived. Successful previews, help and status checks also exit with 0. |
+| `1` | `USAGE_ERROR` | Invalid arguments or an empty queue without a goal. |
+| `2` | `STALLED` | The stall threshold was reached or no unfinished task is ready. |
+| `3` | `ERROR_LIMIT` | Failure or timeout limit reached, or the child failed after marking all tasks complete. |
 | `4` | `MAX_GENERATIONS` | Reached `--max-generations` with unfinished tasks still remaining. |
 
 ## 3. Logs & Post-Run Audit
 
-All relay artifacts live in the global isolated Engram data directory (never inside the target workspace):
+Relay writes run metadata to the global Engram data directory. Logs omit raw child output and replace the bootstrap prompt with a placeholder. Summaries and previews can still contain goals, paths and task details. Keep them private.
 
 - Per-generation logs: `<DATA_ROOT>/workspaces/<workspaceId>/relay-logs/gen-NNN.log`
 - Live rolling summary: `<DATA_ROOT>/workspaces/<workspaceId>/relay-logs/latest-summary.json`
@@ -99,4 +99,4 @@ All relay artifacts live in the global isolated Engram data directory (never ins
 After a relay run stops (whether `COMPLETED`, `STALLED`, `ERROR_LIMIT`, or `MAX_GENERATIONS`):
 1. Run `node scripts/agy-relay.mjs --workspace "<path>" --status` to inspect task counts and generation history.
 2. Open a fresh interactive session and call `engram_rehydrate` to review the latest capsule and `[STALE]` decision flags.
-3. Use `engram_search` to inspect archived tasks, retired invariants, or earlier tool trace failures.
+3. Use `engram_search` to inspect active and historical rules, archived tasks or earlier tool failures. Check each memory status before reuse.

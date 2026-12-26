@@ -1,203 +1,106 @@
-# AGY Engram (`agy-engram`)
+# AGY Engram
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md)
 
-[![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](#)
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/Kazaorus/AGY_Engram/actions/workflows/ci.yml/badge.svg)](https://github.com/Kazaorus/AGY_Engram/actions/workflows/ci.yml)
+[![Node.js](https://img.shields.io/badge/Node.js-22.16%2B%20%2822.x%29%20%7C%2024%2B-339933)](package.json)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**Zero-dependency global Antigravity plugin for compaction-resilient memory, deterministic recovery capsules, write-gated reconciliation, conversation rewind safety, and unattended fresh-context CLI relay.**
+AGY Engram is a global memory plugin for Antigravity. It stores project constraints, tasks and decisions in SQLite outside your workspace. After context compaction, it asks the agent to check completed work, failed approaches and the next action before editing code again.
 
----
+## What changed
 
-## Why AGY Engram?
+- **First-response protection.** If the host compacts during a model request, the pre-tool hook checks the transcript again. It can block a write in the first response before the recovery capsule arrives.
+- **Conversation rewind.** Each conversation tracks its own recovery state, next action and file history. Discarded writes stay out of the current list of modified files.
+- **Memory provenance and expiry.** Recovery prioritizes failures and decisions related to the current task. Search includes permanent rules, even those saved by older versions.
+- **More reliable CLI relay.** A preview leaves the saved goal intact. Repeating an identical checkpoint no longer counts as progress. Task counts cover the full queue.
 
-Long-running agent sessions degrade when context compaction summarizes away hard constraints, verified completions, or failed approaches—causing the agent to repeat dead ends or edit code blindly right after `/compact`.
+## Install and update
 
-**AGY Engram** provides a self-contained external ground-truth memory and hook defense layer that activates automatically across every project without polluting your repositories:
+Use Antigravity with **Node.js 22.16 or later on the 22.x line, or Node.js 24 or later**. The installer checks the built-in `node:sqlite` module and FTS5. There are no third-party npm dependencies or build steps. Git provides revision checks. CLI relay also requires `agy`.
 
-- **Zero Workspace Pollution**: Stores all state in a global, workspace-hashed SQLite database (`node:sqlite` WAL + FTS5) under `~/.gemini/data/agy-engram/` (or `PLUGIN_DATA`). Never creates `.agents/` files inside your repositories and never modifies `~/.gemini/GEMINI.md`.
-- **Zero Runtime Dependencies**: Pure Node.js (`>= 22.5`) ESM using built-in `node:sqlite`. No `npm install`, no build step, no external binaries.
-- **Compaction Self-Healing Loop**:
-  - **Pre-Compaction Evacuation**: One-shot soft (`160K` tokens), hard (`210K` tokens), and 45-step checkpoint nudges before context wraps.
-  - **Dual-Signal Detection**: Millisecond incremental tail-reading of `transcript.jsonl` detecting both explicit `CHECKPOINT`/`COMPACTION` steps (Signal A) and sudden prompt-token cliffs (Signal B).
-  - **Deterministic `<= 3,000`-Token Recovery Capsule**: Strictly prioritized P0–P6 assembly guaranteeing zero truncation of pinned invariants (P1), verified completions (P3), rejected failures (P4), mechanical tool traces, and automatic `[STALE]` file freshness flags on past decisions (P5).
-  - **Write Gate + 3-Strike Circuit Breaker**: After compaction, `PreToolUse` allows reads, artifact edits, and whitelisted read-only shell commands while blocking workspace code writes until the agent calls `engram_ack_rehydrate` (with an automatic 4th-attempt circuit breaker to prevent autonomous deadlocks).
-- **Conversation Rewind / Message Edit Safety**: Detects `step_index` regression in Antigravity's append-only `transcript.jsonl` (plus `initialNumSteps` shrink) and reconciles structured `compactionHistory`—re-locking the gate and re-injecting the capsule if rewound before acknowledgment, unlocking if rewound before compaction, and preventing false token-cliff alerts.
-- **Unattended Fresh-Context CLI Relay (`scripts/agy-relay.mjs`)**: Spawns clean 0-token `agy` generations sliced from the SQLite task DAG with automatic stall, error, and timeout circuit breakers.
+Run these commands in Windows PowerShell or a macOS or Linux shell.
 
----
-
-## Architecture
-
-```mermaid
-flowchart TD
-    T["transcript.jsonl (Append-Only)"] --> H["PreInvocation Hook (< 10ms tail-read)"]
-    H -->|"160K / 210K tokens"| W["One-shot Checkpoint Nudge"]
-    H -->|"CHECKPOINT / Token Cliff / Rewind"| DB[("Global Isolated SQLite WAL + FTS5")]
-    DB --> C["Deterministic <= 3,000-token Capsule (P0-P6 + STALE Check)"]
-    C -->|"injectSteps + Lock Gate"| M["Antigravity Agent"]
-    M -->|"edit_file / write_file"| G["PreToolUse Write Gate (3-Strike Breaker)"]
-    M -->|"engram_ack_rehydrate"| P["PostToolUse: Immediate Unlock + Passive Trace"]
-    DB <-->|"6 Eager MCP Tools"| MCP["Zero-Dep Stdio MCP Server"]
-    DB <-->|"Fresh 0-Token Generations"| R["scripts/agy-relay.mjs"]
-```
-
----
-
-## Prerequisites
-
-- **Node.js `>= 22.5.0`** (with built-in `node:sqlite` and FTS5 support)
-- **Antigravity** (Desktop, IDE, or CLI) on Windows, macOS, or Linux
-
----
-
-## Installation
-
-### Option 1: Clone & Run the Built-in Installer (Recommended)
-
-The installer validates your Node.js version and plugin manifests, then copies only the 13 runtime files into `~/.gemini/config/plugins/agy-engram` (excluding `tests/` and `docs/`).
-
-**macOS / Linux (`bash` / `zsh`):**
-
-```bash
+```sh
 git clone https://github.com/Kazaorus/AGY_Engram.git
 cd AGY_Engram
+node scripts/install.mjs --dry-run
 node scripts/install.mjs
 node scripts/install.mjs --verify
 ```
 
-**Windows (PowerShell):**
+The installer copies 13 runtime files to `~/.gemini/config/plugins/agy-engram`. Restart Antigravity after the first install. To update from a separate source clone, run `git pull --ff-only` and repeat the install and verify commands. If you cloned directly into the plugin directory, run `git pull --ff-only` there instead.
 
-```powershell
-git clone https://github.com/Kazaorus/AGY_Engram.git
-cd AGY_Engram
-node scripts/install.mjs
-node scripts/install.mjs --verify
-```
+> **Restart the Engram MCP server after an update.** Open the plugin details, find engram under MCP and choose Restart from its menu. You can also restart Antigravity. Check that all six tools are ready. Opening a new chat alone can reuse the old process. The installer’s `--verify` checks files on disk and cannot confirm which code the running service loaded.
 
-### Option 2: Direct Clone into the Antigravity Plugins Directory
+To uninstall while keeping memory, remove only the plugin directory. The installer cleans obsolete `src/*.mjs` files from that directory and leaves the separate data directory in place.
 
-```bash
-git clone https://github.com/Kazaorus/AGY_Engram.git ~/.gemini/config/plugins/agy-engram
-```
+## Try it
 
-After installation, **restart Antigravity** (or reload plugins and start a new conversation). AGY Engram stays completely silent in unused workspaces (`{}`) and activates automatically when Engram tools are used or context compaction occurs.
+Send this request to Antigravity in a test workspace.
 
-### Updating & Uninstalling
+> Call engram_checkpoint. Record my explicit rule “Use only Node.js built-in modules” with source user. Set the focus to the parser and the next action to checking empty input. Then call engram_rehydrate and report the rule and next action without editing files.
 
-- **Update**: `git pull` in your clone and re-run `node scripts/install.mjs` (automatically cleans stale `src/*.mjs` files while preserving your SQLite databases).
-- **Uninstall**: Remove `~/.gemini/config/plugins/agy-engram` (and optionally delete `~/.gemini/data/agy-engram` if you also want to erase stored workspace memories).
+Open a second chat in the same workspace and ask `engram_search` for “built-in modules”. The shared rule should be searchable. Resume the first chat to recover its focus and next action. Save an explicit workspace task to hand work to another conversation.
 
----
+### Recover after compaction
 
-## MCP Tools (6 Eager Tools)
+1. `SessionStart` injects a brief summary when active state exists. `PreInvocation` reads new transcript entries and prompts the agent to checkpoint at token thresholds or after extended editing. The reminder itself does not save a checkpoint.
+2. The recovery capsule lists constraints, the next action, blockers, verification evidence and recent traces. Its default budget is 10,500 characters. Follow any `engram_rehydrate(invariant_offset=N)` hint to retrieve omitted rules in full.
+3. On `ACTION REQUIRED` or a `Write Gate` denial, reconcile the summary with the capsule and recheck files marked `STALE`. Call `engram_ack_rehydrate` with the current conversation ID, recovery ID and confirmed next action. Avoid retrying the write in a loop.
+4. On `Transcript is behind this write`, wait for the next invocation. Transcript lag alone does not create a compaction event.
 
-All tools accept an optional `workspace_path` (defaults to the current workspace root).
+The gate covers registered write tools and selected commands. It depends on the host providing transcript and step information. By default, after three counted denials, the fourth attempt can trip the breaker once the capsule has been injected. Parallel denials before injection count once. Hook exceptions fail open. Host permissions still apply.
+
+### Rewind a conversation
+
+| What survives the rewind | Result |
+| --- | --- |
+| Compaction and acknowledgment | The gate stays open. Surviving actions and file traces remain visible. |
+| Compaction only | The gate locks again with a fresh recovery ID. The old acknowledgment fails. |
+| Neither | The conversation returns to the previous surviving epoch and gate state. |
+
+Rewind does not automatically restore files or undo shared workspace memory. Discarded traces remain searchable as history. Check the files separately.
+
+## Six MCP tools
 
 | Tool | Purpose |
-| :--- | :--- |
-| `engram_checkpoint` | One-shot atomic batch persistence of `focus`, `next_action`, `autonomous_mode`, `invariants_add`, `tasks_upsert`, `failures_add`, and `decisions_add`. |
-| `engram_pin` | Pin a non-negotiable invariant (`action="add"`) or explicitly retire an obsolete one (`action="retire"`, auto-archived into FTS5). |
-| `engram_task` | Manage the dependency-aware task DAG (`action="upsert"`, `action="ready"`, `action="archive_done"`). |
-| `engram_rehydrate` | On-demand retrieval of the latest full Ground-Truth Recovery Capsule with live Git state and `[STALE]` decision checks. |
-| `engram_ack_rehydrate` | Acknowledge reconciliation of the injected Recovery Capsule after compaction (records `confirmed_next_action` and optional `summary_drift_notes`) and immediately unlocks the write gate. |
-| `engram_search` | Full-text SQLite FTS5 search across archived tasks, retired invariants, historical decisions, failures, and `auto_trace` logs. |
+| --- | --- |
+| `engram_checkpoint` | Save focus, next action, autonomy, rules, tasks, failures and decisions in one transaction. |
+| `engram_pin` | Add a rule with `add` or retire it with `retire`. |
+| `engram_task` | Update tasks with `upsert`, query actionable work with `ready` and archive completions with `archive_done`. |
+| `engram_rehydrate` | Read the capsule or fetch complete rules from a zero-based offset. |
+| `engram_ack_rehydrate` | Atomically check `conversation_id`, `recovery_id` and `confirmed_next_action`. Optionally include `summary_drift_notes`. |
+| `engram_search` | Search active and historical rules, archived tasks, decisions, failures and tool traces. Filter with `kind` and `limit`. |
 
----
+Every tool accepts `workspace_path`. Desktop hooks normally bind the conversation and workspace for checkpoint, pin, search, recovery and acknowledgment. For direct MCP calls, specify the path or the server will use its working directory. A checkpoint without a conversation ID writes workspace metadata.
 
-## Lifecycle Hooks
+Rule, failure and decision objects support `source`, `task_id`, `branch`, `valid_until`, `verified_at` and `git_head`. New entries default to `unknown`. Reserve `user` for explicit instructions. Use ISO 8601 timestamps with a time zone. To preserve history, give the successor a new ID and set `supersedes` to the old ID of the same kind. Reusing an ID updates the record in place. Check `memory_status` before reuse. Expired, retired and superseded entries are historical.
 
-Registered in [`hooks.json`](hooks.json) with strict Antigravity protojson output and fail-open error isolation:
+## CLI relay
 
-| Hook | Behavior |
-| :--- | :--- |
-| `SessionStart` | Returns `{}` on empty workspaces; injects a compact (`<= 2,800 chars`) cold-start summary when active invariants, tasks, or failures exist. |
-| `PreInvocation` | Incremental byte-offset tail-reader on `transcript.jsonl`; captures step-0 `initial_goal`, emits soft/hard watermark & 45-step checkpoint reminders, detects compaction (Signal A/B) and conversation rewind, injects the Recovery Capsule, and manages write-gate lock state. |
-| `PreToolUse` | Fast-path `< 3ms` allow when unlocked; when locked, permits artifact writes and read-only commands while denying code writes up to 3 times before tripping the anti-deadlock circuit breaker on the 4th attempt. |
-| `PostToolUse` | Immediately unlocks the write gate on successful `engram_ack_rehydrate`, records passive mechanical traces (`auto_trace`) for file edits and commands, and periodically refreshes cached Git status. |
-| `Stop` | Only active when `autonomous_mode` is explicitly `true` and unfinished tasks remain; nudges up to 2 times (resets whenever task state advances) to prevent premature stops. |
+Run from the source clone and replace `.` with your target workspace. If `agy` is missing from PATH, pass `--agy-bin` or set `AGY_BIN`.
 
----
-
-## Fresh-Context CLI Relay (`scripts/agy-relay.mjs`)
-
-For multi-hour or overnight autonomous tasks where single-session compactions accumulate (`[RELAY_ADVISORY]`), run clean 0-token generations backed by the exact same SQLite database:
-
-**macOS / Linux:**
-
-```bash
-# Preview the next generation slice and bootstrap prompt without spawning agy
-node scripts/agy-relay.mjs --workspace "/path/to/repo" --dry-run
-
-# Inspect SQLite task state and latest relay summary
-node scripts/agy-relay.mjs --workspace "/path/to/repo" --status
-
-# Launch unattended multi-generation relay
-node scripts/agy-relay.mjs \
-  --workspace "/path/to/repo" \
-  --goal "Complete auth refactor and ensure full test suite passes" \
-  --max-generations 12 \
-  --tasks-per-gen 2 \
-  --gen-timeout-min 25 \
-  --max-stall-gens 2 \
-  --max-failures 3 \
-  --model "pro" \
-  --yolo
+```sh
+node scripts/agy-relay.mjs --workspace . --status
+node scripts/agy-relay.mjs --workspace . --goal "Verify the parser and its tests" --dry-run
+node scripts/agy-relay.mjs --workspace . --goal "Verify the parser and its tests" --tasks-per-gen 2 --max-generations 4
 ```
 
-**Windows (PowerShell):**
+The last command launches the CLI. Each generation starts a fresh process with a slice of ready tasks. Relay controls when to stop, so the interactive Stop hook stays out of the loop. Defaults are 25 minutes per generation, two stalled generations and three consecutive failures. The examples omit `--yolo`, which skips CLI permission prompts. See the [relay playbook](skills/long-run-relay/SKILL.md).
 
-```powershell
-node scripts/agy-relay.mjs `
-  --workspace "C:\path\to\repo" `
-  --goal "Complete auth refactor and ensure full test suite passes" `
-  --max-generations 12 `
-  --tasks-per-gen 2 `
-  --model "pro" `
-  --yolo
-```
+## Storage and privacy
 
-If `agy` is not on your `PATH`, pass `--agy-bin "/path/to/agy"` (or set `AGY_BIN`).
-
-### Relay Exit Codes
-
-| Code | Status | Description |
-| :--- | :--- | :--- |
-| `0` | `COMPLETED` | All tasks are `done` or `archived` (or `--dry-run` / `--status` succeeded). |
-| `1` | `USAGE_ERROR` | Invalid arguments or empty workspace with no `--goal`. |
-| `2` | `STALLED` | Reached `--max-stall-gens` consecutive clean generations without task, checkpoint, or Git commit progress—or all remaining tasks are blocked. |
-| `3` | `ERROR_LIMIT` | Reached `--max-failures` consecutive non-zero exits or timeouts. |
-| `4` | `MAX_GENERATIONS` | Reached `--max-generations` with unfinished tasks still remaining. |
-
----
-
-## Storage Isolation & Configuration
-
-Data root resolution priority (`src/paths.mjs`):
+Engram resolves the data root in this order.
 
 1. `AGY_ENGRAM_DATA_DIR` environment variable
-2. `PLUGIN_DATA` environment variable (injected by Antigravity; persisted to `~/.gemini/cache/agy-engram-data-root.txt` so CLI scripts share the exact same store)
-3. Cached pointer file `~/.gemini/cache/agy-engram-data-root.txt`
-4. Fallback: `~/.gemini/data/agy-engram/`
+2. Host-provided `PLUGIN_DATA`
+3. Cached pointer at `~/.gemini/cache/agy-engram-data-root.txt`
+4. Default directory `~/.gemini/data/agy-engram/`
 
-Each workspace is keyed by a 16-character SHA-256 hash of its canonical Git root (or directory path):
+The database lives at `workspaces/<workspaceId>/state.db`. Subdirectories under a Git root share memory. Use a consistent SQLite snapshot for backups or account for uncheckpointed WAL data. Engram redacts common credential patterns and leaves historical records untouched. Paths, goals, commands and preview output can still contain private information. Keep real databases, logs and credentials out of version control.
 
-```text
-<DATA_ROOT>/
-├── config.json                              # Optional threshold overrides
-├── registry.json                            # Workspace ID -> canonical path map
-├── cursors/                                 # Fallback hook cursors
-└── workspaces/<workspaceId>/
-    ├── state.db                             # SQLite WAL + FTS5 ground truth
-    └── relay-logs/
-        ├── gen-001.log
-        ├── latest-summary.json
-        └── relay-summary.json
-```
-
-Optional overrides in `<DATA_ROOT>/config.json`:
+Override defaults in `config.json` under the data root.
 
 ```json
 {
@@ -206,29 +109,16 @@ Optional overrides in `<DATA_ROOT>/config.json`:
   "checkpointStepInterval": 45,
   "writeGateMaxDenies": 3,
   "stopMaxNudges": 2,
-  "capsuleMaxChars": 10500
+  "capsuleMaxChars": 10500,
+  "coldStartMaxChars": 2800
 }
 ```
 
----
+## Tests and references
 
-## Development & Testing
-
-```bash
-# Run full test suite with clean stderr (recommended)
+```sh
 npm test
-
-# Run directly with built-in Node test runner
 node --test
-
-# Preview installer output without writing files
-node scripts/install.mjs --dry-run
 ```
 
-For full architectural specifications, see [`docs/SPEC.md`](docs/SPEC.md).
-
----
-
-## License
-
-Licensed under the [Apache License 2.0](LICENSE).
+[Technical specification (Chinese)](docs/SPEC.md) · [Desktop regression guide (Chinese)](docs/DESKTOP-REGRESSION.md) · [Apache 2.0 license](LICENSE)

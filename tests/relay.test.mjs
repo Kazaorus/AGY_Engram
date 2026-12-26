@@ -61,6 +61,16 @@ if (mode === 'timeout') {
     process.stdout.write('Done sleeping\\n');
     process.exit(0);
   }, 15000);
+} else if (mode === 'failed_after_done') {
+  const store = openStore(process.cwd());
+  store.upsertTask({ id: 't', title: 'task', status: 'done' });
+  store.close();
+  process.stdout.write('private' + process.env.AGY_ENGRAM_RELAY_GEN);
+  process.exitCode = 1;
+} else if (mode === 'repeat') {
+  const store = openStore(process.cwd());
+  store.checkpoint({ focus: 'same' });
+  store.close();
 } else if (mode === 'stall') {
   process.stdout.write(JSON.stringify({ ok: true, gen, action: 'noop' }) + '\\n');
   process.exit(0);
@@ -225,6 +235,29 @@ test('agy-relay trips STALLED circuit breaker (exit 2) after consecutive zero-pr
   }
 });
 
+test('failed final processes cannot report success or leak raw output into logs', t => {
+  const workspace = makeTempDir('engram-final-');
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const env = { AGY_ENGRAM_DATA_DIR: path.join(workspace, 'data') };
+  const mock = writeMockAgyScript(workspace, 'failed.mjs', 'failed_after_done');
+  const res = runNodeScript(RELAY_SCRIPT, ['--workspace', workspace, '--goal', 'test', '--agy-bin', mock], env);
+  const ctx = resolveWorkspaceContext(workspace, { env });
+  assert.doesNotMatch(fs.readFileSync(path.join(ctx.relayLogsDir, 'gen-001.log'), 'utf8'), /private1/);
+  assert.equal(res.status, 3, res.stderr);
+});
+
+test('identical checkpoints cannot prevent Relay from stalling', t => {
+  const workspace = makeTempDir('engram-repeat-');
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const env = { AGY_ENGRAM_DATA_DIR: path.join(workspace, 'data') };
+  const store = openStore(workspace, { env });
+  store.checkpoint({ focus: 'same', tasks_upsert: [{ title: 'pending' }] });
+  store.close();
+  const mock = writeMockAgyScript(workspace, 'repeat.mjs', 'repeat');
+  const res = runNodeScript(RELAY_SCRIPT, ['--workspace', workspace, '--max-generations', '2', '--max-stall-gens', '2', '--agy-bin', mock], env);
+  assert.equal(res.status, 2, res.stderr);
+});
+
 test('agy-relay trips ERROR_LIMIT (exit 3) on consecutive process failures and generation timeout', () => {
   const tempRoot = makeTempDir('agy-engram-relay-err-');
   const wsFail = path.join(tempRoot, 'ws-fail');
@@ -370,6 +403,8 @@ test('install.mjs syncs all runtime plugin files cleanly, cleans stale src files
     const installRes = runNodeScript(INSTALL_SCRIPT, ['--target', targetDir]);
     assert.equal(installRes.status, 0, `Installer failed: ${installRes.stderr}`);
     assert.match(installRes.stdout, /Complete/);
+    assert.match(installRes.stdout, /restart the Engram MCP server/i);
+    assert.doesNotMatch(installRes.stdout, /or open a new session/i);
     assert.equal(fs.existsSync(staleFile), false, 'Stale .mjs in src/ should be removed');
 
     const expectedFiles = [

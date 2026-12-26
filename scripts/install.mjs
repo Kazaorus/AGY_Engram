@@ -29,7 +29,7 @@ const EXPECTED_HOOK_EVENTS = [
 function checkNodeVersion(versionStr = process.versions.node) {
   const parts = String(versionStr).split('.').map((n) => Number.parseInt(n, 10) || 0);
   const [major, minor] = parts;
-  return major > 22 || (major === 22 && minor >= 5);
+  return major >= 24 || (major === 22 && minor >= 16);
 }
 
 function collectRuntimeFiles(sourceRoot) {
@@ -135,9 +135,17 @@ export function installPlugin(options = {}) {
   const dryRun = Boolean(options.dryRun);
 
   if (!checkNodeVersion()) {
-    throw new Error(`Node.js >= 22.5.0 is required (current: ${process.versions.node}).`);
+    throw new Error(`Node.js ^22.16.0 or >=24.0.0 is required (current: ${process.versions.node}).`);
   }
 
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite') || {};
+  if (!DatabaseSync) throw new Error('node:sqlite is required.');
+  const probe = new DatabaseSync(':memory:');
+  try {
+    probe.exec('CREATE VIRTUAL TABLE probe USING fts5(body)');
+  } finally {
+    probe.close();
+  }
   const sourceCheck = verifyInstallation(sourceRoot);
   if (!sourceCheck.ok) {
     throw new Error(`Source repository validation failed:\n- ${sourceCheck.errors.join('\n- ')}`);
@@ -275,7 +283,7 @@ if (isExecutedDirectly()) {
     }
     if (!res.dryRun) {
       process.stdout.write(
-        '[INSTALL] Complete. Restart Antigravity or open a new session to activate AGY Engram.\n'
+        '[INSTALL] Complete. Restart Antigravity or restart the Engram MCP server. A new chat alone can reuse the previous server.\n'
       );
     }
   } catch (err) {

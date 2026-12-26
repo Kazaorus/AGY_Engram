@@ -285,6 +285,7 @@ function readIncrementalLines(transcriptPath, startOffset) {
   return {
     exists: true,
     truncated,
+    incomplete: consumedBytes < slice.length,
     newByteOffset: effectiveStart + consumedBytes,
     entries,
   };
@@ -304,7 +305,9 @@ export function scanTranscriptIncremental(transcriptPath, rawCursor, options = {
   const result = {
     cursor,
     truncated: false,
+    incomplete: false,
     entriesProcessed: 0,
+    hasPlannerResponse: false,
     capturedInitialGoal: null,
     compaction: {
       detected: false,
@@ -350,6 +353,7 @@ export function scanTranscriptIncremental(transcriptPath, rawCursor, options = {
 
   const read = readIncrementalLines(transcriptPath, cursor.byteOffset);
   if (!read.exists) {
+    result.incomplete = cursor.byteOffset > 0;
     if (
       hasInitialNumSteps &&
       cursor.lastInitialNumSteps >= 0 &&
@@ -369,7 +373,14 @@ export function scanTranscriptIncremental(transcriptPath, rawCursor, options = {
   }
 
   result.truncated = read.truncated;
+  result.incomplete = Boolean(read.incomplete || (read.truncated && !read.entries.length));
   if (read.truncated) {
+    // A writer may have truncated the file but not flushed the replacement yet.
+    if (!read.entries.length) return result;
+    cursor.initialGoalCaptured = false;
+    cursor.lastCheckpointStep = 0;
+    cursor.lastStepNudgeAtStep = -1;
+    cursor.codeWritesSinceCheckpoint = 0;
     cursor.lastStepIndex = -1;
     cursor.lastInitialNumSteps = -1;
     cursor.lastCompactionStep = -1;
@@ -409,8 +420,11 @@ export function scanTranscriptIncremental(transcriptPath, rawCursor, options = {
         (stepIndex === cursor.lastStepIndex && stepType === 'USER_INPUT'));
 
     if (isStepRewind) {
+      result.hasPlannerResponse = false;
       const fromStep = cursor.lastStepIndex;
+      const earliest = result.rewind.firstReplacedStep ?? stepIndex;
       result.rewind = applyRewindToCursor(cursor, stepIndex, fromStep, 'transcript_step', config);
+      result.rewind.firstReplacedStep = Math.min(earliest, stepIndex);
       cursor.lastStepIndex = stepIndex;
       compactedInThisBatch = false;
       result.changed = true;
@@ -433,6 +447,8 @@ export function scanTranscriptIncremental(transcriptPath, rawCursor, options = {
       cursor.compactionEpoch += 1;
       cursor.lastCompactionStep = stepIndex;
       cursor.peakTokens = 0;
+      cursor.lastEffectiveTokens = 0;
+      result.effectiveTokens = 0;
       cursor.compactionHistory.push({
         epoch: cursor.compactionEpoch,
         stepIndex,
@@ -462,6 +478,7 @@ export function scanTranscriptIncremental(transcriptPath, rawCursor, options = {
 
     // Token watermark & Signal B: token cliff on PLANNER_RESPONSE
     if (stepType === 'PLANNER_RESPONSE') {
+      result.hasPlannerResponse = true;
       const effectiveTokens = extractEffectiveTokens(entry);
       if (effectiveTokens > 0) {
         const previousPeak = cursor.peakTokens;
@@ -476,7 +493,6 @@ export function scanTranscriptIncremental(transcriptPath, rawCursor, options = {
         }
 
         const isTokenCliff =
-          !compactedInThisBatch &&
           previousPeak >= config.tokenCliffMinPeak &&
           effectiveTokens < previousPeak * config.tokenCliffDropRatio &&
           previousPeak - effectiveTokens >= config.tokenCliffMinDelta;
@@ -534,6 +550,14 @@ export function scanTranscriptIncremental(transcriptPath, rawCursor, options = {
       cursor.lastInitialNumSteps = initialNumSteps;
       result.changed = true;
     }
+  }
+
+  if (result.rewind.detected && result.compaction.detected &&
+      result.compaction.stepIndex !== cursor.lastCompactionStep) {
+    result.compaction = {
+      detected: false, signal: null, epoch: cursor.compactionEpoch,
+      tokensBefore: null, tokensAfter: null, stepIndex: null,
+    };
   }
 
   // Watermark pre-evacuation & step-count fallback (only when not compacted or rewound in this batch)
