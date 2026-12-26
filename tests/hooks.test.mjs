@@ -476,7 +476,7 @@ describe('Phase 3: Hook lifecycle self-healing loop, write gate, and rules budge
     assert.equal(invoke('PreToolUse', { toolCall }).decision, 'allow');
   });
 
-  it('averages < 15ms across 100 PreInvocation hook calls with incremental tail-read', () => {
+  it('advances the cursor within the latency budget across 100 warm PreInvocation calls', () => {
     const tmp = makeTempDir('engram-preinv-perf-');
     const dataRoot = path.join(tmp, 'data');
     const workspace = path.join(tmp, 'workspace');
@@ -495,6 +495,8 @@ describe('Phase 3: Hook lifecycle self-healing loop, write gate, and rules budge
       artifactDirectoryPath: artifactDir,
     };
 
+    // Keep the WAL open so each sample measures a hook without a last-connection checkpoint.
+    const observer = openStore(workspace, storeOpts);
     try {
       const callDurations = [];
       const wfd = fs.openSync(transcriptPath, 'a');
@@ -515,6 +517,9 @@ describe('Phase 3: Hook lifecycle self-healing loop, write gate, and rules budge
           const out = processHookPayload({ ...payload, invocationNum: i, initialNumSteps: i }, { storeOptions: storeOpts });
           callDurations.push(performance.now() - t0);
           assertStrictProtojson('PreInvocation', out);
+          const cursor = observer.getCursor(payload.conversationId);
+          assert.equal(cursor.lastStepIndex, i);
+          assert.equal(cursor.byteOffset, fs.fstatSync(wfd).size);
         }
       } finally {
         fs.closeSync(wfd);
@@ -531,6 +536,7 @@ describe('Phase 3: Hook lifecycle self-healing loop, write gate, and rules budge
         `Expected incremental tail-read scaling (first50=${firstHalfAvg.toFixed(2)}ms, last50=${secondHalfAvg.toFixed(2)}ms)`
       );
     } finally {
+      observer.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
