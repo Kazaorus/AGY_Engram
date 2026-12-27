@@ -1,4 +1,4 @@
-# AGY Engram 技术规格
+# AGY Engram 0.2.0 技术规格
 
 本文说明当前实现。安装与快速上手见[中文 README](../README.zh-CN.md)，行为变化见[更新记录](../CHANGELOG.md)，手工验收见[桌面回归指南](DESKTOP-REGRESSION.md)。
 
@@ -71,6 +71,33 @@ flowchart LR
 1. **常规顺序**。若 `PreInvocation` 已能看到压缩，它创建待确认事件、锁定会话并通过 `injectSteps` 注入恢复胶囊。
 2. **首响应直接写入**。若宿主在模型请求期间才压缩，`PreToolUse` 会在执行受保护工具前复查日志。优先用本次路径，否则使用同会话记录的路径。命中时先锁定、拒绝，保留空的 `capsuleInjectedAtStep`。下一次 `PreInvocation` 补发同一恢复 ID 的胶囊，事件只记一次。
 3. **日志滞后**。发现半行、已跟踪的日志暂时消失或工具步号领先且缺少模型响应时，尚未锁定的写入可被临时拒绝。此时提示 `Transcript is behind this write`，不伪造压缩事件。普通水位提醒仍由 `PreInvocation` 处理。
+
+下图展示一次在模型请求期间发生的自动压缩。首个响应直接请求写文件，下一轮才收到恢复胶囊。
+
+```mermaid
+sequenceDiagram
+    participant A as Antigravity
+    participant H as Hook
+    participant T as transcript.jsonl
+    participant D as 工作区 SQLite
+    participant M as Engram MCP
+    A->>H: PreInvocation
+    H->>T: 增量读取，尚未发生压缩
+    H-->>A: 返回，继续模型请求
+    A->>T: 记录自动压缩和首个模型响应
+    A->>H: PreToolUse 请求写文件
+    H->>T: 复查新增步骤，发现压缩
+    H->>D: 建立待确认事件，锁定当前会话
+    H-->>A: 拒绝写入，提示核对记忆
+    A->>H: 下一轮 PreInvocation
+    H->>D: 读取同一恢复 ID，记录注入步骤
+    H-->>A: 注入恢复胶囊
+    A->>M: engram_ack_rehydrate 提交两个 ID 和下一步
+    M->>D: 在同一事务中校验、保存下一步并解锁
+    M-->>A: 确认成功，允许继续
+    A->>H: PostToolUse
+    H->>D: 对齐已提交的 ACK 步骤
+```
 
 ### 3.3 写闸门与 ACK
 

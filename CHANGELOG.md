@@ -2,7 +2,7 @@
 
 [English README](README.md) · [中文说明](README.zh-CN.md) · [技术规格](docs/SPEC.md)
 
-## Unreleased
+## 0.2.0
 
 ### Upgrade notes
 

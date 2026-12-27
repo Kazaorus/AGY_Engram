@@ -7,7 +7,7 @@ import { MEMORY_SOURCES, openStore, redactSensitive } from './store.mjs';
 
 export const SERVER_INFO = Object.freeze({
   name: 'agy-engram',
-  version: '0.1.0',
+  version: '0.2.0',
 });
 
 export const DEFAULT_PROTOCOL_VERSION = '2024-11-05';

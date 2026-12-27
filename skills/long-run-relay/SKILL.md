@@ -36,7 +36,7 @@ An explicit `--goal` takes precedence over `--goal-file` and the saved goal. A d
 
 ```bash
 # Preview the next generation prompt and task slice without spawning agy
-node scripts/agy-relay.mjs --workspace "/path/to/repo" --dry-run
+node scripts/agy-relay.mjs --workspace "/path/to/repo" --goal "Complete auth refactor and ensure full test suite passes" --dry-run
 
 # Inspect current SQLite task state and latest relay summary
 node scripts/agy-relay.mjs --workspace "/path/to/repo" --status
@@ -56,7 +56,7 @@ node scripts/agy-relay.mjs \
 
 ```powershell
 # Preview the next generation prompt and task slice without spawning agy
-node scripts/agy-relay.mjs --workspace "C:\path\to\repo" --dry-run
+node scripts/agy-relay.mjs --workspace "C:\path\to\repo" --goal "Complete auth refactor and ensure full test suite passes" --dry-run
 
 # Inspect current SQLite task state and latest relay summary
 node scripts/agy-relay.mjs --workspace "C:\path\to\repo" --status

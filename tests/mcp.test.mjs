@@ -147,6 +147,10 @@ describe('Phase 2: Zero-dependency Stdio MCP Server', () => {
       assert.equal(initRes.jsonrpc, '2.0');
       assert.equal(initRes.result.protocolVersion, '2025-03-26');
       assert.equal(initRes.result.serverInfo.name, 'agy-engram');
+      for (const file of ['plugin.json', 'package.json']) {
+        const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, file), 'utf8'));
+        assert.equal(initRes.result.serverInfo.version, manifest.version, file);
+      }
       assert.ok(initRes.result.capabilities.tools);
 
       client.notify('notifications/initialized', {});
