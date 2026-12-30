@@ -11,6 +11,7 @@ export const DEFAULT_TARGET_DIR = path.join(os.homedir(), '.gemini', 'config', '
 const STATIC_RUNTIME_FILES = [
   'package.json',
   'plugin.json',
+  'assets/logo.svg',
   'hooks.json',
   'mcp_config.json',
   'rules/AGENTS.md',
@@ -95,6 +96,9 @@ export function verifyInstallation(dirPath) {
     }
     if (plugin.displayName !== 'AGY Engram') {
       errors.push(`plugin.json displayName must be "AGY Engram" (got: ${plugin.displayName})`);
+    }
+    if (!plugin.logo || !fs.existsSync(path.join(dirPath, plugin.logo))) {
+      errors.push(`plugin.json logo asset missing: ${plugin.logo || '(unset)'}`);
     }
   }
 

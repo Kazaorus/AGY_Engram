@@ -66,7 +66,7 @@ node scripts/install.mjs
 node scripts/install.mjs --verify
 ```
 
-安装器会检查插件清单，将 13 个运行文件复制到 `~/.gemini/config/plugins/agy-engram`。测试和文档保留在源码目录。
+安装器会检查插件清单，将 14 个运行文件复制到 `~/.gemini/config/plugins/agy-engram`。测试和文档保留在源码目录。
 
 ### 方式二 · 直接克隆到全局插件目录
 

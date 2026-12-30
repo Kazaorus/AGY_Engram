@@ -410,6 +410,7 @@ test('install.mjs syncs all runtime plugin files cleanly, cleans stale src files
     const expectedFiles = [
       'package.json',
       'plugin.json',
+      'assets/logo.svg',
       'hooks.json',
       'mcp_config.json',
       'rules/AGENTS.md',
@@ -425,6 +426,8 @@ test('install.mjs syncs all runtime plugin files cleanly, cleans stale src files
     for (const rel of expectedFiles) {
       assert.ok(fs.existsSync(path.join(targetDir, rel)), `Installed plugin missing ${rel}`);
     }
+    const installedManifest = JSON.parse(fs.readFileSync(path.join(targetDir, 'plugin.json'), 'utf8'));
+    assert.equal(installedManifest.logo, 'assets/logo.svg');
     // Tests and docs must NOT be copied to installed plugin dir
     assert.equal(fs.existsSync(path.join(targetDir, 'tests')), false);
     assert.equal(fs.existsSync(path.join(targetDir, 'docs')), false);

@@ -3,6 +3,7 @@
   "displayName": "AGY Engram",
   "version": "0.2.0",
   "description": "Zero-dependency global Antigravity plugin for compaction-resilient memory, deterministic recovery capsules, write-gated reconciliation, and fresh-context CLI relay.",
+  "logo": "assets/logo.svg",
   "author": {
     "name": "Kazaorus",
     "url": "https://github.com/Kazaorus"

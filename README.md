@@ -66,7 +66,7 @@ node scripts/install.mjs
 node scripts/install.mjs --verify
 ```
 
-The installer validates the manifests and copies 13 runtime files into `~/.gemini/config/plugins/agy-engram`. Tests and documentation stay in the source clone.
+The installer validates the manifests and copies 14 runtime files into `~/.gemini/config/plugins/agy-engram`. Tests and documentation stay in the source clone.
 
 ### Option 2 · Clone directly into the global plugin directory
 
